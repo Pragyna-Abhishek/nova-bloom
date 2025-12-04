@@ -6,8 +6,19 @@
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXContainerItemProxy section */
+		38A9D00B2F1F3B0200A1F9B1 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 3869FEAA2ECBAFA900C713BC /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 3869FEB12ECBAFA900C713BC;
+			remoteInfo = "Nova Bloom";
+		};
+/* End PBXContainerItemProxy section */
+
 /* Begin PBXFileReference section */
 		3869FEB22ECBAFA900C713BC /* Nova Bloom.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Nova Bloom.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		38A9D0012F1F3B0200A1F9B1 /* Nova BloomTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = "Nova BloomTests.xctest"; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -16,10 +27,22 @@
 			path = "Nova Bloom";
 			sourceTree = "<group>";
 		};
+		38A9D0022F1F3B0200A1F9B1 /* Nova BloomTests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = "Nova BloomTests";
+			sourceTree = "<group>";
+		};
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
 		3869FEAF2ECBAFA900C713BC /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		38A9D0052F1F3B0200A1F9B1 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -33,6 +56,7 @@
 			isa = PBXGroup;
 			children = (
 				3869FEB42ECBAFA900C713BC /* Nova Bloom */,
+				38A9D0022F1F3B0200A1F9B1 /* Nova BloomTests */,
 				3869FEB32ECBAFA900C713BC /* Products */,
 			);
 			sourceTree = "<group>";
@@ -41,6 +65,7 @@
 			isa = PBXGroup;
 			children = (
 				3869FEB22ECBAFA900C713BC /* Nova Bloom.app */,
+				38A9D0012F1F3B0200A1F9B1 /* Nova BloomTests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -70,6 +95,27 @@
 			productReference = 3869FEB22ECBAFA900C713BC /* Nova Bloom.app */;
 			productType = "com.apple.product-type.application";
 		};
+		38A9D0032F1F3B0200A1F9B1 /* Nova BloomTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 38A9D0072F1F3B0200A1F9B1 /* Build configuration list for PBXNativeTarget "Nova BloomTests" */;
+			buildPhases = (
+				38A9D0042F1F3B0200A1F9B1 /* Sources */,
+				38A9D0052F1F3B0200A1F9B1 /* Frameworks */,
+				38A9D0062F1F3B0200A1F9B1 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				38A9D00A2F1F3B0200A1F9B1 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				38A9D0022F1F3B0200A1F9B1 /* Nova BloomTests */,
+			);
+			name = "Nova BloomTests";
+			productName = "Nova BloomTests";
+			productReference = 38A9D0012F1F3B0200A1F9B1 /* Nova BloomTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -78,10 +124,14 @@
 			attributes = {
 				BuildIndependentTargetsInParallel = 1;
 				LastSwiftUpdateCheck = 1640;
-				LastUpgradeCheck = 1640;
+				LastUpgradeCheck = 2610;
 				TargetAttributes = {
 					3869FEB12ECBAFA900C713BC = {
 						CreatedOnToolsVersion = 16.4;
+					};
+					38A9D0032F1F3B0200A1F9B1 = {
+						CreatedOnToolsVersion = 16.4;
+						TestTargetID = 3869FEB12ECBAFA900C713BC;
 					};
 				};
 			};
@@ -100,12 +150,20 @@
 			projectRoot = "";
 			targets = (
 				3869FEB12ECBAFA900C713BC /* Nova Bloom */,
+				38A9D0032F1F3B0200A1F9B1 /* Nova BloomTests */,
 			);
 		};
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
 		3869FEB02ECBAFA900C713BC /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		38A9D0062F1F3B0200A1F9B1 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -122,7 +180,22 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		38A9D0042F1F3B0200A1F9B1 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		38A9D00A2F1F3B0200A1F9B1 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 3869FEB12ECBAFA900C713BC /* Nova Bloom */;
+			targetProxy = 38A9D00B2F1F3B0200A1F9B1 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		3869FEC02ECBAFAA00C713BC /* Debug */ = {
@@ -184,6 +257,7 @@
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
 				SDKROOT = iphoneos;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 			};
@@ -241,6 +315,7 @@
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				SDKROOT = iphoneos;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_COMPILATION_MODE = wholemodule;
 				VALIDATE_PRODUCT = YES;
 			};
@@ -256,6 +331,7 @@
 				DEVELOPMENT_TEAM = D4YDM347FR;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_NSCameraUsageDescription = "To capture images";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -284,6 +360,7 @@
 				DEVELOPMENT_TEAM = D4YDM347FR;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_NSCameraUsageDescription = "To capture images";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -299,6 +376,42 @@
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		38A9D0082F1F3B0200A1F9B1 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = D4YDM347FR;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.5;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "com.abhititty.Nova-BloomTests";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Nova Bloom.app/$(BUNDLE_EXECUTABLE_FOLDER_NAME)/Nova Bloom";
+			};
+			name = Debug;
+		};
+		38A9D0092F1F3B0200A1F9B1 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = D4YDM347FR;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.5;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "com.abhititty.Nova-BloomTests";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Nova Bloom.app/$(BUNDLE_EXECUTABLE_FOLDER_NAME)/Nova Bloom";
 			};
 			name = Release;
 		};
@@ -319,6 +432,15 @@
 			buildConfigurations = (
 				3869FEC32ECBAFAA00C713BC /* Debug */,
 				3869FEC42ECBAFAA00C713BC /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		38A9D0072F1F3B0200A1F9B1 /* Build configuration list for PBXNativeTarget "Nova BloomTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				38A9D0082F1F3B0200A1F9B1 /* Debug */,
+				38A9D0092F1F3B0200A1F9B1 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
