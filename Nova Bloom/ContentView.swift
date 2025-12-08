@@ -14,7 +14,6 @@ struct ContentView: View {
     @StateObject private var cameraManager: CameraManager
     @State private var showingSettings = false
     @State private var showingGallery = false
-    @State private var isCapturing = false
 
     init(context: NSManagedObjectContext = PersistenceController.shared.container.viewContext) {
         _cameraManager = StateObject(wrappedValue: CameraManager(context: context))
@@ -53,22 +52,32 @@ struct ContentView: View {
 
                     Spacer()
 
+                    if cameraManager.isBursting {
+                        Text(cameraManager.burstProgress)
+                            .font(.subheadline.monospacedDigit())
+                            .padding(8)
+                            .background(Color.black.opacity(0.5))
+                            .cornerRadius(8)
+                    } else if cameraManager.captureProRAW && cameraManager.proRAWSupported {
+                        Text("ProRAW burst (experimental)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.yellow)
+                            .padding(6)
+                            .background(Color.black.opacity(0.5))
+                            .cornerRadius(6)
+                    }
+
                     HStack {
                         Spacer()
                         Button(action: {
-                            // Capture burst
-                            isCapturing = true
                             cameraManager.captureBurst()
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                                isCapturing = false
-                            }
                         }) {
                             Circle()
                                 .strokeBorder(Color.white, lineWidth: 4)
                                 .frame(width: 78, height: 78)
                                 .overlay(
                                     Circle()
-                                        .fill(isCapturing ? Color.red : Color.white)
+                                        .fill(cameraManager.isBursting ? Color.red : Color.white)
                                         .frame(width: 64, height: 64)
                                 )
                         }

@@ -23,14 +23,47 @@ struct ProcessingSettingsView: View {
                     }
                 }
 
+                Section(header: Text("Pipeline")) {
+                    Toggle("Bayer merge (own RAW stack)", isOn: $settings.useBayerMerge)
+                    Toggle("Align frames (handheld)", isOn: $settings.alignFrames)
+                }
+
+                Section(header: Text("Rendering"),
+                        footer: Text("Full resolution merges and renders the whole 12 MP mosaic (slower, more memory). Chroma denoise is strong by design; luma denoise is gentle and keeps texture.")) {
+                    Toggle("Full resolution", isOn: $settings.fullResolution)
+                    RenderSlider(title: "Chroma denoise", value: $settings.chromaDenoise)
+                    RenderSlider(title: "Luma denoise", value: $settings.lumaDenoise)
+                    RenderSlider(title: "Sharpness", value: $settings.sharpness)
+                    RenderSlider(title: "Shadow lift", value: $settings.shadowLift)
+                    RenderSlider(title: "Contrast", value: $settings.contrast)
+                    RenderSlider(title: "Keep light colour (warmth)", value: $settings.warmth)
+                    Toggle("Remove hot pixels", isOn: $settings.removeHotPixels)
+                    Picker("Render engine", selection: $settings.renderEngine) {
+                        Text("Nova").tag(ProcessingSettings.RenderEngine.nova)
+                        Text("Apple RAW (merged DNG)").tag(ProcessingSettings.RenderEngine.apple)
+                    }
+                    Toggle("Write merged DNG", isOn: $settings.writeMergedDNG)
+                    Toggle("Save to Photos", isOn: $settings.saveToPhotos)
+                }
+
+                Section(header: Text("Experimental")) {
+                    Toggle("Handheld super-resolution", isOn: $settings.superResolution)
+                    Toggle("ML denoise", isOn: $settings.mlDenoise)
+                    Toggle("Low-light denoise (auto)", isOn: $settings.lowLightDenoise)
+                }
+
+                Section(header: Text("Debug")) {
+                    Toggle("Write debug dumps", isOn: $settings.debugDumps)
+                }
+
                 Section(header: Text("Alignment")) {
                     Toggle("Use IMU seed", isOn: $settings.enableIMUSeed)
                     Toggle("Local optical refinement", isOn: $settings.enableLocalAlignment)
                     VStack(alignment: .leading, spacing: 6) {
-                        Slider(value: $settings.motionRejectionThreshold, in: 0.02...0.5, step: 0.01) {
-                            Text("Motion cutoff")
+                        Slider(value: $settings.motionRobustness, in: 1.5...6, step: 0.1) {
+                            Text("Motion robustness")
                         }
-                        Text(String(format: "Reject frames when residual > %.2f", settings.motionRejectionThreshold))
+                        Text(String(format: "Down-weight pixels differing from the reference by > %.1f sigma (lower = stricter)", settings.motionRobustness))
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
@@ -73,4 +106,17 @@ struct ProcessingSettingsView: View {
     }
 }
 
+/// 0...1 slider with its current value underneath.
+private struct RenderSlider: View {
+    let title: String
+    @Binding var value: Double
 
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Slider(value: $value, in: 0...1, step: 0.05) { Text(title) }
+            Text(String(format: "%@: %.2f", title, value))
+                .font(.caption)
+                .foregroundColor(.secondary)
+        }
+    }
+}

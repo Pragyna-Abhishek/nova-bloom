@@ -17,9 +17,9 @@ extension ProcessedOutput {
         let output = ProcessedOutput(context: context)
         output.id = UUID()
         output.createdAt = Date()
-        output.previewURL = previewURL?.path
-        output.linearOutputURL = linearURL?.path
-        output.toneMappedURL = toneMappedURL?.path
+        output.previewURL = previewURL.map { FrameStore.relativePath(for: $0) }
+        output.linearOutputURL = linearURL.map { FrameStore.relativePath(for: $0) }
+        output.toneMappedURL = toneMappedURL.map { FrameStore.relativePath(for: $0) }
         if let data = try? JSONEncoder().encode(settings) {
             output.settingsJSON = String(data: data, encoding: .utf8)
         }
@@ -29,15 +29,15 @@ extension ProcessedOutput {
     }
 
     var previewFileURL: URL? {
-        previewURL.flatMap { URL(fileURLWithPath: $0) }
+        previewURL.map { FrameStore.resolve($0) }
     }
 
     var linearFileURL: URL? {
-        linearOutputURL.flatMap { URL(fileURLWithPath: $0) }
+        linearOutputURL.map { FrameStore.resolve($0) }
     }
 
     var toneMappedFileURL: URL? {
-        toneMappedURL.flatMap { URL(fileURLWithPath: $0) }
+        toneMappedURL.map { FrameStore.resolve($0) }
     }
 
     var decodedSettings: ProcessingSettings? {

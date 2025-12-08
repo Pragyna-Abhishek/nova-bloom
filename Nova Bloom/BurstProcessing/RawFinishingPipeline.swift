@@ -26,6 +26,21 @@ final class RawFinishingPipeline {
         reinhardKernel = RawFinishingPipeline.makeReinhardKernel()
     }
 
+    /// Writes a linear 16-bit TIFF of `image` to captures/<burst>/debug/<name>.tiff (debugDumps only).
+    @discardableResult
+    func writeDebugDump(_ image: CIImage, named name: String, burstID: UUID?) -> URL? {
+        guard let burstID else { return nil }
+        let dir = FrameStore.burstDirectory(id: burstID).appendingPathComponent("debug", isDirectory: true)
+        guard FrameStore.ensureDirectory(dir) else { return nil }
+        let url = dir.appendingPathComponent("\(name).tiff")
+        do {
+            try writeTIFF(image: image, url: url)
+            return url
+        } catch {
+            return nil
+        }
+    }
+
     func finish(image: CIImage,
                 referenceSample: FrameSample,
                 settings: ProcessingSettings) throws -> BurstProcessingResult {

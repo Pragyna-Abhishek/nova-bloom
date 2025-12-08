@@ -10,14 +10,18 @@ import AVFoundation
 import UIKit
 import CoreData
 import CoreMotion
+import ImageIO
 
 enum CameraManagerError: LocalizedError { 
     case authorizationDenied
     case noCameraAvailable
     case sessionNotRunning
+    case captureStalled
 
     var errorDescription: String? {
         switch self {
+        case .captureStalled:
+            return "The camera stopped delivering frames at these exposure settings. Try a lower Max ISO."
         case .authorizationDenied:
             return "Camera access is required to capture photos."
         case .noCameraAvailable:
@@ -40,6 +44,8 @@ enum CaptureRole: String, Codable, CaseIterable, Identifiable {
     case anchor
     case long
     case highISO
+    /// Short "protect highlights" frame appended at the end of a night burst (-3 EV via shutter).
+    case short
 
     var id: String { rawValue }
 
@@ -49,6 +55,7 @@ enum CaptureRole: String, Codable, CaseIterable, Identifiable {
         case .anchor: return "Anchor"
         case .long: return "Long"
         case .highISO: return "High ISO"
+        case .short: return "Short (highlights)"
         }
     }
 }
@@ -86,7 +93,8 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var lastError: Error?
     @Published var latestPreviewImage: UIImage?
     @Published private(set) var authorizationStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
-    @Published var burstCount = 3
+    /// Frame count; with the auto night plan this is the maximum number of long frames.
+    @Published var burstCount = 16
     @Published var highlightFrameCount = 1
     @Published var highlightExposureBias: Double = 0
     @Published var tryRaw = true
@@ -109,6 +117,38 @@ final class CameraManager: NSObject, ObservableObject {
     @Published private(set) var darkFrameCapturedAt: Date?
     @Published private(set) var darkFrameFileName: String?
     @Published var exposureWarning: String?
+    /// Auto = tripod-style plan when the gyro says the phone is still; Tripod / Handheld force the choice.
+    @Published var stabilityMode: StabilityMode = StabilityMode(rawValue: UserDefaults.standard.string(forKey: "nb.stabilityMode") ?? "") ?? .auto {
+        didSet { UserDefaults.standard.set(stabilityMode.rawValue, forKey: "nb.stabilityMode") }
+    }
+    /// Night-plan ISO ceiling when photon-starved: 3200, 6400 or 0 (device max). Normal ceiling stays 3200.
+    @Published var maxISOSetting: Int = {
+        let v = UserDefaults.standard.integer(forKey: "nb.maxISOSetting")
+        return UserDefaults.standard.object(forKey: "nb.maxISOSetting") != nil && [3200, 6400, 0].contains(v) ? v : 3200
+    }() {
+        didSet { UserDefaults.standard.set(maxISOSetting, forKey: "nb.maxISOSetting") }
+    }
+    /// Chooses shutter/ISO from the camera's own metering (long shutter on a tripod) instead of the fixed anchor values.
+    @Published var autoNightPlan = true
+    @Published private(set) var autoPlanDescription: String?
+    /// Night HDR: append short -3 EV frames at the end of the burst so clipped highlights can be filled.
+    @Published var protectHighlights = false
+    /// Experimental: capture the fixed-exposure sequence as Apple ProRAW DNGs (no .cfa sidecars;
+    /// processing falls back to the single-frame path). Only offered when `proRAWSupported`.
+    @Published var captureProRAW = false {
+        didSet {
+            guard captureProRAW != oldValue else { return }
+            let enable = captureProRAW
+            sessionQueue.async { self.setAppleProRAWEnabled(enable) }
+        }
+    }
+    @Published private(set) var proRAWSupported = false
+    @Published var diagnosticsMode = false
+    @Published var sceneName = ""
+    @Published private(set) var isBursting = false
+    @Published private(set) var calibrationSummary: String?
+    @Published private(set) var burstProgress = ""
+    @Published private(set) var lastManifestSummary: String?
     var photoOutputAvailableRawTypesDescription: String {
         let types = photoOutput.availableRawPhotoPixelFormatTypes
         if types.isEmpty { return "None" }
@@ -140,6 +180,32 @@ final class CameraManager: NSObject, ObservableObject {
     private var motionSamples: [MotionSample] = []
     private var isCapturingDarkFrame = false
     private var currentDarkFrameURL: URL?
+    private var manifest: BurstManifest?
+    private var burstDirectory: URL?
+    private var burstStartTime: Date?
+    private var lastPhotoTimestamp: Double?
+    private let saveGroup = DispatchGroup()
+    private var recordsByIndex: [Int: CaptureFrameRecord] = [:]
+    /// Watchdog state (sessionQueue): consecutive frames that never completed, frames delivered.
+    private var stalledFrames = 0
+    private var framesReceived = 0
+    private var lockedFocus = false
+    private var calibrationPlan: [FrameCapturePlan]?
+    private var manifestNote: String?
+    private var manifestNightPlan: NightPlanRecord?
+    private var burstIsProRAW = false
+
+    // Preview metering (video data output, ~2 fps) and gyro shake, shared across queues under `meterLock`.
+    private let videoOutput = AVCaptureVideoDataOutput()
+    private let videoQueue = DispatchQueue(label: "camera.video.meter.queue", qos: .utility)
+    private let meterLock = NSLock()
+    private var latestPreviewStats: PreviewLumaStats?
+    private var lastPreviewMeasureTime: TimeInterval = 0
+    private var lastPlanRefreshTime: TimeInterval = 0
+    private var meteringPaused = false
+    private var gyroSamples: [(t: TimeInterval, w2: Double)] = []
+    private static let previewMeasureInterval = 0.5
+    private static let planRefreshInterval = 2.0
 
     var maxSupportedExposureSeconds: Double {
         videoDeviceInput?.device.activeFormat.maxExposureDuration.seconds ?? 1.0
@@ -229,7 +295,34 @@ final class CameraManager: NSObject, ObservableObject {
 
             self.session.addOutput(photoOutput)
             self.photoOutput = photoOutput
+            let proRAW = DeviceCapabilities.supportsAppleProRAW(output: photoOutput)
+            DispatchQueue.main.async {
+                self.proRAWSupported = proRAW
+                if !proRAW { self.captureProRAW = false }
+            }
+
+            // Cheap preview metering stream: 8-bit luma is all we read, late frames are dropped,
+            // and the delegate only measures every `previewMeasureInterval` seconds.
+            self.videoOutput.alwaysDiscardsLateVideoFrames = true
+            let formats = self.videoOutput.availableVideoPixelFormatTypes
+            let preferred = [kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
+            if let format = preferred.first(where: { formats.contains($0) }) {
+                self.videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: format]
+            }
+            if self.session.canAddOutput(self.videoOutput) {
+                self.session.addOutput(self.videoOutput)
+                self.videoOutput.setSampleBufferDelegate(self, queue: self.videoQueue)
+            }
         }
+    }
+
+    /// Enabling ProRAW reconfigures the output; only done when the user turns the mode on.
+    private func setAppleProRAWEnabled(_ enabled: Bool) {
+        guard isSessionConfigured, photoOutput.isAppleProRAWSupported,
+              photoOutput.isAppleProRAWEnabled != enabled, !isCapturingBurst else { return }
+        session.beginConfiguration()
+        photoOutput.isAppleProRAWEnabled = enabled
+        session.commitConfiguration()
     }
 
     func attachPreviewLayer(_ layer: AVCaptureVideoPreviewLayer) {
@@ -246,6 +339,7 @@ final class CameraManager: NSObject, ObservableObject {
         sessionQueue.async {
             guard self.isSessionConfigured, !self.session.isRunning else { return }
             self.session.startRunning()
+            self.startGyroMonitoring()
             DispatchQueue.main.async { self.isSessionRunning = true }
         }
     }
@@ -254,6 +348,7 @@ final class CameraManager: NSObject, ObservableObject {
         sessionQueue.async {
             guard self.session.isRunning else { return }
             self.session.stopRunning()
+            self.stopGyroMonitoring()
             DispatchQueue.main.async { self.isSessionRunning = false }
         }
     }
@@ -261,7 +356,7 @@ final class CameraManager: NSObject, ObservableObject {
     // MARK: - Capture burst
     func captureBurst() {
         sessionQueue.async {
-            self.exposureWarning = nil
+            DispatchQueue.main.async { self.exposureWarning = nil }
             guard self.isSessionRunning else {
                 DispatchQueue.main.async { self.lastError = CameraManagerError.sessionNotRunning }
                 return
@@ -274,13 +369,44 @@ final class CameraManager: NSObject, ObservableObject {
 
             guard !self.isCapturingBurst else { return }
 
-            let frameCount = max(1, min(self.burstCount, 100))
+            let frameCount = self.calibrationPlan?.count ?? max(1, min(self.burstCount, 100))
             guard self.prepareBurstSession(totalFrames: frameCount) else { return }
 
             self.isCapturingBurst = true
+            self.setMeteringPaused(true)
+            DispatchQueue.main.async { self.isBursting = true; self.burstProgress = "Preparing" }
             self.pendingCaptureIDs.removeAll()
             self.nextSequenceIndex = 0
-            self.captureNextPhoto()
+            self.lockFocusAndWhiteBalance { [weak self] in
+                self?.sessionQueue.async { self?.captureNextPhoto() }
+            }
+        }
+    }
+
+    /// Lens-covered calibration: a grid of ISO x shutter dark frames, analysed into NoiseCalibration.
+    func captureCalibration() {
+        sessionQueue.async {
+            guard !self.isCapturingBurst, let device = self.videoDeviceInput?.device else { return }
+            let minISO = Double(device.activeFormat.minISO)
+            let maxISO = Double(device.activeFormat.maxISO)
+            let isos = [minISO, 100, 200, 400, 800, 1600, 3200, maxISO]
+                .map { max(minISO, min(maxISO, $0)) }
+            var unique: [Double] = []
+            for iso in isos where !unique.contains(where: { abs($0 - iso) < 1 }) { unique.append(iso) }
+            // 1 s matches the still/tripod night plan: the black pedestal shifts by ~2 counts between
+            // 1/4 s and 1 s at ISO 3200, which is as large as the signal in a very dark scene.
+            let shutters = [1.0 / 30.0, 0.25, 1.0]
+            var plan: [FrameCapturePlan] = []
+            for iso in unique {
+                for shutter in shutters {
+                    let plan1 = FrameCapturePlan(evBias: 0, iso: iso, shutter: self.clampShutter(shutter), role: .anchor)
+                    plan.append(plan1)
+                    plan.append(plan1)
+                }
+            }
+            self.calibrationPlan = plan
+            DispatchQueue.main.async { self.calibrationSummary = "Calibrating… keep the lens covered" }
+            self.captureBurst()
         }
     }
 
@@ -295,23 +421,40 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    private func prepareBurstSession(totalFrames: Int) -> Bool {
-        plannedFrames = makeExposurePlan(frameCount: totalFrames)
+    private func prepareBurstSession(totalFrames requestedFrames: Int) -> Bool {
+        plannedFrames = makeExposurePlan(frameCount: requestedFrames)
         guard !plannedFrames.isEmpty else { return false }
+        // The auto night plan chooses its own frame count (requestedFrames is then a maximum).
+        let totalFrames = plannedFrames.count
+        burstIsProRAW = calibrationPlan == nil && captureProRAW && tryRaw && photoOutput.isAppleProRAWEnabled
+            && photoOutput.availableRawPhotoPixelFormatTypes.contains { AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) }
+        let proRAW = burstIsProRAW
+        let shortCount = plannedFrames.filter { $0.role == .short }.count
+
+        let caps = DeviceCapabilities.current
+        let burstID = UUID()
+        let dir = FrameStore.burstDirectory(id: burstID)
+        guard FrameStore.ensureDirectory(dir) else {
+            DispatchQueue.main.async { self.lastError = CocoaError(.fileWriteUnknown) }
+            return false
+        }
 
         var didCreate = false
+        let tripod = manifestNightPlan?.tripod ?? (stabilityMode == .tripod)
+        let diagnostics = diagnosticsMode
         context.performAndWait {
             let burst = BurstSession(context: context)
-            burst.id = UUID()
+            burst.id = burstID
             burst.timestamp = Date()
-            burst.deviceModel = UIDevice.current.localizedModel
-            burst.captureMode = chunkDelay > 0 ? "sequential-delayed" : "sequential"
+            burst.deviceModel = caps.hardwareIdentifier
+            let family = proRAW ? "proraw-fixed" : "bayer-fixed"
+            burst.captureMode = calibrationPlan != nil ? "calibration" : diagnostics ? "diagnostics" : (tripod ? "\(family)-tripod" : "\(family)-handheld")
             burst.totalFrames = Int32(totalFrames)
-            burst.highlightFrames = Int32(min(max(highlightFrameCount, 0), totalFrames))
-            burst.highlightExposureBias = highlightExposureBias
-            burst.manualISO = manualISOEnabled ? manualISOValue : 0
-            burst.manualShutter = manualShutterEnabled ? manualShutterSeconds : 0
-            burst.darkFrameURL = currentDarkFrameURL?.path
+            burst.highlightFrames = 0
+            burst.highlightExposureBias = 0
+            burst.manualISO = plannedFrames.first?.iso ?? 0
+            burst.manualShutter = plannedFrames.first?.shutter ?? 0
+            burst.darkFrameURL = currentDarkFrameURL.map { FrameStore.relativePath(for: $0) }
             let planSnapshots = plannedFrames.enumerated().map { index, plan in
                 plan.snapshot(index: index)
             }
@@ -326,13 +469,42 @@ final class CameraManager: NSObject, ObservableObject {
                 DispatchQueue.main.async { self.lastError = error }
             }
         }
-        if didCreate {
-            startMotionLogging()
+        guard didCreate else { return false }
+
+        var m = BurstManifest(burstID: burstID,
+                              startedAt: Date(),
+                              tripod: tripod,
+                              deviceIdentifier: caps.hardwareIdentifier,
+                              osVersion: caps.osVersion,
+                              appVersion: caps.appVersion,
+                              mode: calibrationPlan != nil ? "calibration" : diagnostics ? "diagnostics" : (proRAW ? "proraw-fixed" : "bayer-fixed"),
+                              plannedFrames: totalFrames)
+        m.diagnostics = diagnostics
+        m.exposureNote = manifestNote
+        m.nightPlan = manifestNightPlan
+        m.proRAW = proRAW ? true : nil
+        m.shortFrames = shortCount > 0 ? shortCount : nil
+        manifestNote = nil
+        manifestNightPlan = nil
+        if let device = videoDeviceInput?.device {
+            m.activeFormat = DeviceCapabilities.activeFormatInfo(device: device, output: photoOutput)
         }
-        return didCreate
+        manifest = m
+        burstDirectory = dir
+        burstStartTime = Date()
+        lastPhotoTimestamp = nil
+        recordsByIndex.removeAll()
+        stalledFrames = 0
+        framesReceived = 0
+        startMotionLogging()
+        return true
     }
 
+    /// Fixed-exposure Bayer burst: every frame uses the same shutter/ISO. The EV-bias
+    /// ladder is gone (exposureTargetBias has no effect in custom exposure mode).
+    /// The custom plan editor remains as an expert mode.
     private func makeExposurePlan(frameCount: Int) -> [FrameCapturePlan] {
+        if let calibrationPlan { return calibrationPlan }
         guard frameCount > 0 else { return [] }
 
         if useCustomPlan, !customPlanEntries.isEmpty {
@@ -350,62 +522,175 @@ final class CameraManager: NSObject, ObservableObject {
                 if frames.count == frameCount { break }
             }
             while frames.count < frameCount {
-                frames.append(FrameCapturePlan(evBias: baseExposureBias,
-                                               iso: anchorISOValue,
-                                               shutter: anchorShutterSeconds,
-                                               role: .anchor))
+                frames.append(frames.last ?? FrameCapturePlan(evBias: 0, iso: anchorISOValue,
+                                                              shutter: anchorShutterSeconds, role: .anchor))
             }
             return frames
         }
 
-        let anchorCount = max(1, min(frameCount, Int(round(Double(frameCount) * anchorFrameRatio))))
-        let highlight = max(1, min(highlightFrameCount, anchorCount))
-        let underCount = max(0, anchorCount - highlight)
-        let longCount = max(0, frameCount - anchorCount)
-
-        var frames: [FrameCapturePlan] = []
-
-        for _ in 0..<highlight {
-            frames.append(FrameCapturePlan(evBias: highlightExposureBias,
-                                           iso: anchorISOValue,
-                                           shutter: anchorShutterSeconds,
-                                           role: .highlight))
-        }
-
-        for i in 0..<underCount {
-            let ev = baseExposureBias + (Double(i) * exposureStepPerFrame)
-            frames.append(FrameCapturePlan(evBias: ev,
-                                           iso: anchorISOValue,
-                                           shutter: anchorShutterSeconds,
-                                           role: .anchor))
-        }
-
-        for _ in 0..<longCount {
-            frames.append(FrameCapturePlan(evBias: baseExposureBias,
-                                           iso: longExposureISOValue,
-                                           shutter: longExposureShutterSeconds,
-                                           role: .long))
-        }
-
-        if highISOFrameCount > 0 && frames.count > 0 {
-            for offset in 0..<min(highISOFrameCount, frames.count) {
-                var plan = frames[frames.count - 1 - offset]
-                plan.iso = highISOValue
-                plan.role = .highISO
-                frames[frames.count - 1 - offset] = plan
+        if autoNightPlan, !manualISOEnabled, !manualShutterEnabled, let night = computeNightPlan(maxFrames: frameCount) {
+            let text = NightExposurePlanner.summary(night)
+            DispatchQueue.main.async { self.autoPlanDescription = text }
+            manifestNote = text
+            manifestNightPlan = night.record
+            DispatchQueue.main.async { self.exposureWarning = nil }
+            let long = FrameCapturePlan(evBias: 0, iso: night.iso, shutter: night.shutter, role: .long)
+            var frames = Array(repeating: long, count: night.longFrames)
+            // Short frames go last so reference selection (sharpest of the first 3) picks a long frame.
+            if night.shortFrames > 0 {
+                let ev = log2((night.shortISO * night.shortShutter) / (night.iso * night.shutter))
+                let short = FrameCapturePlan(evBias: ev, iso: night.shortISO, shutter: night.shortShutter, role: .short)
+                frames += Array(repeating: short, count: night.shortFrames)
             }
+            return Array(frames.prefix(100))
         }
-
-        while frames.count < frameCount {
-            frames.append(FrameCapturePlan(evBias: baseExposureBias,
-                                           iso: anchorISOValue,
-                                           shutter: anchorShutterSeconds,
-                                           role: .anchor))
-        }
-
-        return frames
+        let iso = clampISO(manualISOEnabled ? manualISOValue : anchorISOValue)
+        let shutter = clampShutter(manualShutterEnabled ? manualShutterSeconds : anchorShutterSeconds)
+        updateExposureWarning(requested: manualShutterEnabled ? manualShutterSeconds : anchorShutterSeconds,
+                              clamped: shutter)
+        let plan = FrameCapturePlan(evBias: 0, iso: iso, shutter: shutter, role: .anchor)
+        return Array(repeating: plan, count: frameCount)
     }
 
+    /// Night plan from the device's metering (see NightExposurePlanner): the converged AE, or the
+    /// preview-luma measurement when the AE is pinned at max ISO; tripod spends the frame exposure on
+    /// the longest shutter, handheld caps the shutter from gyro shake. Call on the session queue.
+    private func computeNightPlan(maxFrames: Int) -> NightExposurePlanner.Plan? {
+        guard let device = videoDeviceInput?.device else { return nil }
+        let format = device.activeFormat
+        let limits = NightExposurePlanner.Limits(minISO: Double(format.minISO),
+                                                 maxISO: Double(format.maxISO),
+                                                 minShutter: format.minExposureDuration.seconds,
+                                                 maxShutter: format.maxExposureDuration.seconds,
+                                                 aeMaxShutter: device.activeMaxExposureDuration.seconds)
+        meterLock.lock()
+        let preview = latestPreviewStats
+        meterLock.unlock()
+        let input = NightExposurePlanner.Input(meteredISO: Double(device.iso),
+                                               meteredShutter: device.exposureDuration.seconds,
+                                               limits: limits,
+                                               preview: preview,
+                                               now: ProcessInfo.processInfo.systemUptime,
+                                               stability: stabilityMode,
+                                               gyroRMS: currentGyroRMS(),
+                                               maxFrames: max(1, min(max(maxFrames, NightExposurePlanner.nightMaxFrames), 100)),
+                                               protectHighlights: protectHighlights,
+                                               // No escalation past 3200: on the 16 Pro the analog gain tops
+                                               // out near ISO 430 (DNG BaselineExposure carries the rest), so
+                                               // higher ISO gives identical raw data, and ISO 12096 at 1 s
+                                               // stalled the capture. `maxISOSetting` is kept but unused.
+                                               isoCeilingSetting: NightExposurePlanner.isoCeilingNormal)
+        return NightExposurePlanner.plan(input)
+    }
+
+    /// Recomputes the night plan summary for display without capturing (Settings / camera overlay).
+    func refreshNightPlan() {
+        sessionQueue.async {
+            guard !self.isCapturingBurst, self.autoNightPlan,
+                  !self.manualISOEnabled, !self.manualShutterEnabled, !self.useCustomPlan else { return }
+            guard let plan = self.computeNightPlan(maxFrames: self.burstCount) else { return }
+            let text = NightExposurePlanner.summary(plan)
+            DispatchQueue.main.async {
+                if self.autoPlanDescription != text { self.autoPlanDescription = text }
+            }
+        }
+    }
+
+    // MARK: Gyro shake (for the handheld shutter cap)
+    private func startGyroMonitoring() {
+        guard motionManager.isGyroAvailable, !motionManager.isGyroActive else { return }
+        motionManager.gyroUpdateInterval = 1.0 / 30.0
+        motionManager.startGyroUpdates(to: motionQueue) { [weak self] data, _ in
+            guard let self, let r = data?.rotationRate else { return }
+            let t = data?.timestamp ?? ProcessInfo.processInfo.systemUptime
+            self.meterLock.lock()
+            self.gyroSamples.append((t, r.x * r.x + r.y * r.y + r.z * r.z))
+            if let first = self.gyroSamples.first, t - first.t > 2.0 {
+                self.gyroSamples.removeAll { t - $0.t > 1.5 }
+            }
+            self.meterLock.unlock()
+        }
+    }
+
+    private func stopGyroMonitoring() {
+        if motionManager.isGyroActive { motionManager.stopGyroUpdates() }
+        meterLock.lock()
+        gyroSamples.removeAll()
+        meterLock.unlock()
+    }
+
+    /// RMS angular rate (rad/s) over the second before the last 0.3 s, nil when there is no recent
+    /// gyro data. The newest 0.3 s is skipped so the jolt of tapping the shutter doesn't make a phone
+    /// resting on a surface look handheld.
+    private func currentGyroRMS() -> Double? {
+        meterLock.lock()
+        defer { meterLock.unlock() }
+        guard let last = gyroSamples.last,
+              ProcessInfo.processInfo.systemUptime - last.t < 1.0 else { return nil }
+        let recent = gyroSamples.filter { last.t - $0.t >= 0.3 && last.t - $0.t <= 1.3 }
+        guard recent.count >= 10 else { return nil }
+        return (recent.reduce(0) { $0 + $1.w2 } / Double(recent.count)).squareRoot()
+    }
+
+    // MARK: Focus / white balance locks
+    private func lockFocusAndWhiteBalance(completion: @escaping () -> Void) {
+        guard let device = videoDeviceInput?.device else { completion(); return }
+        do {
+            try device.lockForConfiguration()
+        } catch {
+            DispatchQueue.main.async { self.lastError = error }
+            completion()
+            return
+        }
+
+        // White balance: lock at the currently converged gains and record them.
+        if device.isWhiteBalanceModeSupported(.locked) {
+            let gains = device.deviceWhiteBalanceGains
+            let maxGain = device.maxWhiteBalanceGain
+            let clamped = AVCaptureDevice.WhiteBalanceGains(
+                redGain: max(1, min(maxGain, gains.redGain)),
+                greenGain: max(1, min(maxGain, gains.greenGain)),
+                blueGain: max(1, min(maxGain, gains.blueGain)))
+            device.setWhiteBalanceModeLocked(with: clamped, completionHandler: nil)
+            manifest?.whiteBalanceGains = [Double(clamped.redGain), Double(clamped.greenGain), Double(clamped.blueGain)]
+        }
+
+        // Focus: lock at the current lens position. In the dark autofocus can hunt, so if the
+        // lens position is unsettled or the scene is very dark we fall back to ~infinity.
+        let position: Float = device.isAdjustingFocus ? 1.0 : device.lensPosition
+        if device.isLockingFocusWithCustomLensPositionSupported {
+            lockedFocus = true
+            manifest?.focusLensPosition = Double(position)
+            let done = Self.once(after: 2, on: sessionQueue, completion)
+            device.setFocusModeLocked(lensPosition: position) { _ in done() }
+            device.unlockForConfiguration()
+        } else {
+            device.unlockForConfiguration()
+            completion()
+        }
+    }
+
+    private func restoreAutoModes() {
+        guard let device = videoDeviceInput?.device else { return }
+        do {
+            try device.lockForConfiguration()
+            if device.isFocusModeSupported(.continuousAutoFocus) { device.focusMode = .continuousAutoFocus }
+            if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                device.whiteBalanceMode = .continuousAutoWhiteBalance
+            }
+            if device.isExposureModeSupported(.continuousAutoExposure) {
+                device.exposureMode = .continuousAutoExposure
+            }
+            device.unlockForConfiguration()
+        } catch {
+            DispatchQueue.main.async { self.lastError = error }
+        }
+        lockedFocus = false
+    }
+
+    // MARK: Sequencing (sessionQueue)
+    /// Sequential fixed-exposure capture: set exposure, wait for the completion handler,
+    /// capture, verify, then immediately capture the next frame.
     private func captureNextPhoto() {
         guard isCapturingBurst else { return }
         guard nextSequenceIndex < plannedFrames.count else {
@@ -413,14 +698,72 @@ final class CameraManager: NSObject, ObservableObject {
             return
         }
 
-        let plan = plannedFrames[nextSequenceIndex]
-        applyExposure(for: nextSequenceIndex, plan: plan)
-
-        let settings = makePhotoSettings()
         let sequenceIndex = nextSequenceIndex
+        let plan = plannedFrames[sequenceIndex]
         nextSequenceIndex += 1
-        pendingCaptureIDs[settings.uniqueID] = sequenceIndex
-        photoOutput.capturePhoto(with: settings, delegate: self)
+        DispatchQueue.main.async { self.burstProgress = "Frame \(sequenceIndex + 1)/\(self.plannedFrames.count)" }
+
+        // The exposure completion handler is not guaranteed to fire (seen at max ISO + 1 s), so it
+        // carries a deadline; the frame's EXIF still records what was actually used.
+        let exposureDeadline = plan.shutter * 4 + 2
+        applyExposure(plan: plan, completion: Self.once(after: exposureDeadline, on: sessionQueue) { [weak self] in
+            guard let self else { return }
+            self.sessionQueue.async {
+                guard self.isCapturingBurst else { return }
+                let settings = self.makePhotoSettings(allowProRAW: self.burstIsProRAW)
+                let id = settings.uniqueID
+                self.pendingCaptureIDs[id] = sequenceIndex
+                self.photoOutput.capturePhoto(with: settings, delegate: self)
+                self.armCaptureWatchdog(id: id, seconds: plan.shutter + Self.captureWatchdogSlack)
+            }
+        })
+    }
+
+    /// Seconds beyond the shutter to wait for a frame's delegate callbacks before skipping it.
+    private static let captureWatchdogSlack = 15.0
+    /// Consecutive stalled frames after which the burst is ended with what it has.
+    private static let maxStalledFrames = 2
+
+    /// Skips a frame whose capture never completes; after `maxStalledFrames` in a row the burst ends
+    /// (keeping captured frames) instead of hanging with the shutter button stuck.
+    private func armCaptureWatchdog(id: Int64, seconds: Double) {
+        sessionQueue.asyncAfter(deadline: .now() + seconds) { [weak self] in
+            guard let self, self.isCapturingBurst,
+                  self.pendingCaptureIDs.removeValue(forKey: id) != nil else { return }
+            self.stalledFrames += 1
+            DispatchQueue.main.async { self.burstProgress = "Frame timed out" }
+            if self.stalledFrames >= Self.maxStalledFrames {
+                self.nextSequenceIndex = self.plannedFrames.count
+                if self.framesReceived == 0 {
+                    self.cancelCurrentBurst()
+                    DispatchQueue.main.async { self.lastError = CameraManagerError.captureStalled }
+                    return
+                }
+            }
+            if self.pendingCaptureIDs.isEmpty {
+                if self.nextSequenceIndex >= self.plannedFrames.count {
+                    self.finishBurstIfNeeded()
+                } else {
+                    self.scheduleNextCapture()
+                }
+            }
+        }
+    }
+
+    /// Wraps `body` so it runs exactly once: on the first call, or after `seconds` if never called.
+    private static func once(after seconds: Double, on queue: DispatchQueue,
+                             _ body: @escaping () -> Void) -> () -> Void {
+        let lock = NSLock()
+        var fired = false
+        let fire = {
+            lock.lock()
+            let first = !fired
+            fired = true
+            lock.unlock()
+            if first { body() }
+        }
+        queue.asyncAfter(deadline: .now() + seconds) { fire() }
+        return fire
     }
 
     private func scheduleNextCapture() {
@@ -442,52 +785,110 @@ final class CameraManager: NSObject, ObservableObject {
         let burstID = activeBurstObjectID
         let framesCaptured = nextSequenceIndex
         let motionPayload = stopMotionLogging()
-        isCapturingBurst = false
-        plannedFrames.removeAll()
-        nextSequenceIndex = 0
-        exposureWarning = nil
-
-        context.performAndWait {
-            do {
-                if let burstID,
-                   let burst = try? context.existingObject(with: burstID) as? BurstSession {
-                    burst.totalFrames = Int32(framesCaptured)
-                    if let motionPayload {
-                        burst.motionLog = motionPayload
-                    }
+        // Wait for all background file writes before finalizing.
+        saveGroup.notify(queue: sessionQueue) { [weak self] in
+            guard let self else { return }
+            let wasCalibration = self.calibrationPlan != nil
+            let dir = self.burstDirectory
+            self.writeManifest(motion: motionPayload)
+            if wasCalibration {
+                self.calibrationPlan = nil
+                var text = "Calibration failed: no Bayer planes captured"
+                if let dir, let calibration = NoiseCalibration.build(fromBurstAt: dir) {
+                    calibration.save()
+                    text = "Calibrated \(calibration.entries.count) ISOs, \(calibration.hotPixels.count) hot pixels"
                 }
-                try context.save()
-            } catch {
-                DispatchQueue.main.async { self.lastError = error }
+                DispatchQueue.main.async { self.calibrationSummary = text }
+            }
+            self.context.performAndWait {
+                do {
+                    if let burstID,
+                       let burst = try? self.context.existingObject(with: burstID) as? BurstSession {
+                        burst.totalFrames = Int32(framesCaptured)
+                        if let motionPayload { burst.motionLog = motionPayload }
+                    }
+                    try self.context.save()
+                } catch {
+                    DispatchQueue.main.async { self.lastError = error }
+                }
+            }
+            self.restoreAutoModes()
+            self.isCapturingBurst = false
+            self.setMeteringPaused(false)
+            self.plannedFrames.removeAll()
+            self.nextSequenceIndex = 0
+            self.activeBurstObjectID = nil
+            self.manifest = nil
+            DispatchQueue.main.async {
+                self.isBursting = false
+                self.burstProgress = ""
             }
         }
-        activeBurstObjectID = nil
+    }
+
+    private func writeManifest(motion: String?) {
+        guard var m = manifest, let dir = burstDirectory else { return }
+        m.frames = recordsByIndex.values.sorted { $0.index < $1.index }
+        m.failedFrames = max(0, m.plannedFrames - m.frames.count) + m.frames.filter { $0.errorDescription != nil }.count
+        m.mismatchedFrames = m.frames.filter { !$0.exposureMatchesRequest }.count
+        m.captureDurationSeconds = Date().timeIntervalSince(burstStartTime ?? m.startedAt)
+        let intervals = m.frames.compactMap { $0.intervalFromPrevious }
+        m.meanFrameInterval = intervals.isEmpty ? nil : intervals.reduce(0, +) / Double(intervals.count)
+        CaptureDiagnostics.writeJSON(m, to: dir.appendingPathComponent("manifest.json"))
+        if let motion, let data = motion.data(using: .utf8) {
+            try? data.write(to: dir.appendingPathComponent("motion.json"), options: .atomic)
+        }
+
+        let pixelOK = m.frames.filter { $0.pixelBuffer.available }.count
+        var summary = String(format: "%d/%d frames, %.1fs total", m.frames.count, m.plannedFrames, m.captureDurationSeconds)
+        if let mean = m.meanFrameInterval { summary += String(format: ", %.2fs/frame", mean) }
+        summary += ", Bayer buffer \(pixelOK)/\(m.frames.count)"
+        if m.mismatchedFrames > 0 { summary += ", \(m.mismatchedFrames) exposure mismatches" }
+        let text = summary
+        DispatchQueue.main.async { self.lastManifestSummary = text }
     }
 
     private func cancelCurrentBurst() {
         _ = stopMotionLogging()
         let burstID = activeBurstObjectID
+        let dir = burstDirectory
         isCapturingBurst = false
+        setMeteringPaused(false)
         plannedFrames.removeAll()
         pendingCaptureIDs.removeAll()
         nextSequenceIndex = 0
-        exposureWarning = nil
         activeBurstObjectID = nil
-        if let burstID {
-            context.performAndWait {
-                if let burst = try? context.existingObject(with: burstID) as? BurstSession {
-                    context.delete(burst)
-                    try? context.save()
+        manifest = nil
+        burstDirectory = nil
+        calibrationPlan = nil
+        restoreAutoModes()
+        DispatchQueue.main.async { self.exposureWarning = nil; self.isBursting = false; self.burstProgress = "" }
+        saveGroup.notify(queue: sessionQueue) { [weak self] in
+            guard let self else { return }
+            if let dir { try? FileManager.default.removeItem(at: dir) }
+            if let burstID {
+                self.context.performAndWait {
+                    if let burst = try? self.context.existingObject(with: burstID) as? BurstSession {
+                        self.context.delete(burst)
+                        try? self.context.save()
+                    }
                 }
             }
         }
     }
 
-    private func makePhotoSettings() -> AVCapturePhotoSettings {
+    private func makePhotoSettings(allowProRAW: Bool = false) -> AVCapturePhotoSettings {
+        // Prefer a plain Bayer RAW format. ProRAW is already demosaiced and partly processed,
+        // so it is only used by the experimental ProRAW burst mode.
         let rawTypes = photoOutput.availableRawPhotoPixelFormatTypes
-        let rawEnabled = tryRaw && !rawTypes.isEmpty
+        let bayerType = rawTypes.first { !AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) }
+        let proRAWType = rawTypes.first { AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) }
         let settings: AVCapturePhotoSettings
-        if rawEnabled, let rawType = rawTypes.first {
+        if tryRaw, allowProRAW, let rawType = proRAWType {
+            settings = AVCapturePhotoSettings(rawPixelFormatType: rawType, processedFormat: nil)
+            // Ask for the least multi-frame processing so each DNG is one fixed exposure.
+            settings.photoQualityPrioritization = .speed
+        } else if tryRaw, let rawType = bayerType {
             settings = AVCapturePhotoSettings(rawPixelFormatType: rawType, processedFormat: nil)
         } else {
             settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
@@ -507,44 +908,28 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    private func applyExposure(for sequenceIndex: Int, plan: FrameCapturePlan) {
-        applyExposureBias(plan.evBias)
-        if manualISOEnabled || manualShutterEnabled {
-            setManualExposure()
-        } else {
-            setProgrammaticExposure(iso: plan.iso, shutter: plan.shutter)
-        }
-    }
+    /// Sets custom exposure and calls `completion` once the device reports it has been applied.
+    private func applyExposure(plan: FrameCapturePlan, completion: @escaping () -> Void) {
+        guard let device = videoDeviceInput?.device else { completion(); return }
+        let iso = Float(clampISO(plan.iso))
+        let duration = CMTimeMakeWithSeconds(clampShutter(plan.shutter), preferredTimescale: 1_000_000_000)
 
-    private func setManualExposure() {
-        guard let device = videoDeviceInput?.device else { return }
+        // Skip the round-trip when the device already sits at the requested exposure. The device
+        // quantizes ISO (3200 reads back as 3198.46), so compare relatively; re-applying the same
+        // exposure costs a few frame times (~1 s per frame at 1/4 s).
+        if device.exposureMode == .custom,
+           abs(device.iso - iso) < max(0.5, iso * 0.01),
+           abs(device.exposureDuration.seconds - duration.seconds) < duration.seconds * 0.005 {
+            completion()
+            return
+        }
         do {
             try device.lockForConfiguration()
-            let requestedISO = manualISOEnabled ? manualISOValue : Double(device.iso)
-            let requestedShutter = manualShutterEnabled ? manualShutterSeconds : device.exposureDuration.seconds
-            let clampedISO = clampISO(requestedISO)
-            let clampedShutter = clampShutter(requestedShutter)
-            updateExposureWarning(requested: requestedShutter, clamped: clampedShutter)
-            let duration = CMTimeMakeWithSeconds(clampedShutter, preferredTimescale: 1_000_000_000)
-            device.setExposureModeCustom(duration: duration, iso: Float(clampedISO), completionHandler: nil)
+            device.setExposureModeCustom(duration: duration, iso: iso) { _ in completion() }
             device.unlockForConfiguration()
         } catch {
             DispatchQueue.main.async { self.lastError = error }
-        }
-    }
-
-    private func setProgrammaticExposure(iso: Double, shutter: Double) {
-        guard let device = videoDeviceInput?.device else { return }
-        do {
-            try device.lockForConfiguration()
-            let clampedISO = clampISO(iso)
-            let clampedShutter = clampShutter(shutter)
-            updateExposureWarning(requested: shutter, clamped: clampedShutter)
-            let duration = CMTimeMakeWithSeconds(clampedShutter, preferredTimescale: 1_000_000_000)
-            device.setExposureModeCustom(duration: duration, iso: Float(clampedISO), completionHandler: nil)
-            device.unlockForConfiguration()
-        } catch {
-            DispatchQueue.main.async { self.lastError = error }
+            completion()
         }
     }
 
@@ -569,18 +954,6 @@ final class CameraManager: NSObject, ObservableObject {
         let minSeconds = device.activeFormat.minExposureDuration.seconds
         let maxSeconds = device.activeFormat.maxExposureDuration.seconds
         return max(minSeconds, min(maxSeconds, value))
-    }
-
-    private func applyExposureBias(_ bias: Double) {
-        guard let device = videoDeviceInput?.device else { return }
-        do {
-            try device.lockForConfiguration()
-            let clamped = max(Double(device.minExposureTargetBias), min(Double(device.maxExposureTargetBias), bias))
-            device.setExposureTargetBias(Float(clamped), completionHandler: nil)
-            device.unlockForConfiguration()
-        } catch {
-            DispatchQueue.main.async { self.lastError = error }
-        }
     }
 
     private func startMotionLogging() {
@@ -621,53 +994,47 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     // MARK: - Save photo data
-    private func savePhotoData(_ data: Data,
-                               isRaw: Bool,
-                               iso: Double?,
-                               exposure: Double?,
-                               evBias: Double,
-                               sequenceIndex: Int,
-                               focusDistance: Double,
-                               burstID: NSManagedObjectID,
-                               role: CaptureRole) {
-        let uuid = UUID().uuidString
-        let ext = isRaw ? "dng" : "jpg"
-        let filename = "\(uuid).\(ext)"
-        let fm = FileManager.default
-        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
-        let photosDir = docs.appendingPathComponent("captures", isDirectory: true)
-        if !fm.fileExists(atPath: photosDir.path) {
-            try? fm.createDirectory(at: photosDir, withIntermediateDirectories: true)
-        }
-        let fileURL = photosDir.appendingPathComponent(filename)
+    private func saveFrame(dngData: Data,
+                           cfa: Data?,
+                           record: CaptureFrameRecord,
+                           evBias: Double,
+                           burstID: NSManagedObjectID,
+                           burstDir: URL,
+                           burstUUID: UUID) {
+        let base = FrameStore.frameBaseName(index: record.index)
+        let ext = record.isProRAW || record.dngFile != nil ? "dng" : "jpg"
+        let fileURL = burstDir.appendingPathComponent("\(base).\(ext)")
         do {
-            try data.write(to: fileURL, options: .atomic)
-            let previewPath: String? = isRaw ? nil : fileURL.path
-            // Create Core Data object
-            try context.performAndWait {
+            try dngData.write(to: fileURL, options: .atomic)
+            var rec = record
+            if let cfa, !cfa.isEmpty {
+                let cfaURL = burstDir.appendingPathComponent("\(base).cfa")
+                try cfa.write(to: cfaURL, options: .atomic)
+                rec.pixelBuffer.cfaFile = cfaURL.lastPathComponent
+            }
+            rec.dngFile = fileURL.lastPathComponent
+            CaptureDiagnostics.writeJSON(rec, to: burstDir.appendingPathComponent("\(base).json"))
+            let isRaw = ext == "dng"
+            context.performAndWait {
                 guard let burst = try? context.existingObject(with: burstID) as? BurstSession else { return }
                 let ent = CapturedPhoto(context: context)
                 ent.id = UUID()
                 ent.timestamp = Date()
-                ent.fileURL = fileURL.path
-                ent.iso = iso ?? 0
-                ent.exposure = exposure ?? 0
+                ent.fileURL = FrameStore.relativePath(for: fileURL)
+                ent.iso = rec.actualISO ?? rec.requestedISO
+                ent.exposure = rec.actualExposure ?? rec.requestedShutter
                 ent.isRaw = isRaw
-                ent.sequenceIndex = Int32(sequenceIndex)
+                ent.sequenceIndex = Int32(rec.index)
                 ent.evBias = evBias
-                ent.focusDistance = focusDistance
-                ent.previewURL = previewPath
+                ent.focusDistance = rec.lensPosition ?? 0
+                ent.previewURL = isRaw ? nil : FrameStore.relativePath(for: fileURL)
                 ent.burst = burst
-                ent.captureRole = role.rawValue
-                try context.save()
+                ent.captureRole = rec.role
+                do { try context.save() } catch { DispatchQueue.main.async { self.lastError = error } }
             }
-            DispatchQueue.main.async {
-                // Optionally keep a small JPG preview in memory
-                if !isRaw, let ui = UIImage(data: data) {
-                    self.latestPreviewImage = ui
-                } else {
-                    // later: try generating quick preview from RAW (too expensive atm)
-                }
+            sessionQueue.async { self.recordsByIndex[rec.index] = rec }
+            if !isRaw, let ui = UIImage(data: dngData) {
+                DispatchQueue.main.async { self.latestPreviewImage = ui }
             }
         } catch {
             DispatchQueue.main.async { self.lastError = error }
@@ -716,41 +1083,84 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             return
         }
 
-        guard let burstID = activeBurstObjectID else { return }
-
-        let captureID = photo.resolvedSettings.uniqueID
-        guard let sequenceIndex = pendingCaptureIDs[captureID] else { return }
-
-        let fallbackPlan = FrameCapturePlan(evBias: baseExposureBias,
-                                            iso: anchorISOValue,
-                                            shutter: anchorShutterSeconds,
-                                            role: .anchor)
-        let plan = sequenceIndex < plannedFrames.count ? plannedFrames[sequenceIndex] : fallbackPlan
-
-        var iso: Double? = nil
-        var exposure: Double? = nil
-        if let exif = photo.metadata["{Exif}"] as? [String: Any] {
-            if let isoVal = exif["ISOSpeedRatings"] as? [NSNumber], let first = isoVal.first {
-                iso = first.doubleValue
-            }
-            if let exp = exif["ExposureTime"] as? NSNumber {
-                exposure = exp.doubleValue
+        // Copy the Bayer plane now: the pixel buffer is recycled after this callback returns.
+        var cfa: Data?
+        var bufferInfo = PixelBufferInfo.unavailable
+        let rawFormat: OSType? = photo.pixelBuffer.map { CVPixelBufferGetPixelFormatType($0) }
+        let proRAW = rawFormat.map { AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) } ?? false
+        if photo.isRawPhoto, let buffer = photo.pixelBuffer {
+            if proRAW {
+                // Demosaiced RGB: no CFA sidecar, just describe the buffer.
+                bufferInfo = PixelBufferInfo(available: true,
+                                             fourCC: CaptureDiagnostics.fourCCString(CVPixelBufferGetPixelFormatType(buffer)),
+                                             width: CVPixelBufferGetWidth(buffer),
+                                             height: CVPixelBufferGetHeight(buffer),
+                                             bytesPerRow: CVPixelBufferGetBytesPerRow(buffer))
+            } else if let copied = CaptureDiagnostics.copyPixelBuffer(buffer) {
+                cfa = copied.data
+                bufferInfo = copied.info
             }
         }
-
+        let meta = CaptureDiagnostics.dngMetadata(from: data)
+        let captureID = photo.resolvedSettings.uniqueID
+        let timestamp = photo.timestamp.seconds
         let isRaw = photo.isRawPhoto
-        let focusDistance = Double(videoDeviceInput?.device.lensPosition ?? 0)
+        let thermal = CaptureDiagnostics.thermalDescription(ProcessInfo.processInfo.thermalState)
+        var exifISO: Double?
+        var exifExposure: Double?
+        if let exif = photo.metadata["{Exif}"] as? [String: Any] {
+            if let isoVal = exif["ISOSpeedRatings"] as? [NSNumber], let first = isoVal.first {
+                exifISO = first.doubleValue
+            }
+            if let exp = exif["ExposureTime"] as? NSNumber { exifExposure = exp.doubleValue }
+        }
+        let device = videoDeviceInput?.device
+        let deviceISO = device.map { Double($0.iso) }
+        let deviceExposure = device?.exposureDuration.seconds
+        let lens = device.map { Double($0.lensPosition) }
 
-        DispatchQueue.global(qos: .utility).async {
-            self.savePhotoData(data,
-                               isRaw: isRaw,
-                               iso: iso,
-                               exposure: exposure,
-                               evBias: plan.evBias,
-                               sequenceIndex: sequenceIndex,
-                               focusDistance: focusDistance,
-                               burstID: burstID,
-                               role: plan.role)
+        sessionQueue.async {
+            guard let burstID = self.activeBurstObjectID,
+                  let dir = self.burstDirectory,
+                  let burstUUID = self.manifest?.burstID,
+                  let sequenceIndex = self.pendingCaptureIDs[captureID] else { return }
+            self.framesReceived += 1
+            self.stalledFrames = 0
+            let plan = sequenceIndex < self.plannedFrames.count
+                ? self.plannedFrames[sequenceIndex]
+                : FrameCapturePlan(evBias: 0, iso: self.anchorISOValue, shutter: self.anchorShutterSeconds, role: .anchor)
+            let interval = self.lastPhotoTimestamp.map { timestamp - $0 }
+            self.lastPhotoTimestamp = timestamp
+            let record = CaptureFrameRecord(
+                index: sequenceIndex,
+                role: plan.role.rawValue,
+                requestedISO: plan.iso,
+                requestedShutter: plan.shutter,
+                actualISO: exifISO,
+                actualExposure: exifExposure,
+                deviceISO: deviceISO,
+                deviceExposure: deviceExposure,
+                exposureMatchesRequest: CaptureDiagnostics.matches(requestedISO: plan.iso,
+                                                                   requestedShutter: plan.shutter,
+                                                                   actualISO: exifISO,
+                                                                   actualExposure: exifExposure),
+                lensPosition: lens,
+                rawPixelFormat: isRaw ? rawFormat : nil,
+                isProRAW: proRAW,
+                photoTimestamp: timestamp,
+                intervalFromPrevious: interval,
+                thermalState: thermal,
+                dngFile: isRaw ? "pending" : nil,
+                pixelBuffer: bufferInfo,
+                dng: meta.dng,
+                exif: meta.exif,
+                errorDescription: nil)
+            self.saveGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                defer { self.saveGroup.leave() }
+                self.saveFrame(dngData: data, cfa: cfa, record: record, evBias: plan.evBias,
+                               burstID: burstID, burstDir: dir, burstUUID: burstUUID)
+            }
         }
     }
 
@@ -760,9 +1170,10 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             sessionQueue.async { self.cancelCurrentBurst() }
             return
         }
-        guard isCapturingBurst else { return }
         sessionQueue.async {
-            self.pendingCaptureIDs.removeValue(forKey: resolvedSettings.uniqueID)
+            // A frame the watchdog already skipped must not schedule a second next capture.
+            guard self.isCapturingBurst,
+                  self.pendingCaptureIDs.removeValue(forKey: resolvedSettings.uniqueID) != nil else { return }
             if self.pendingCaptureIDs.isEmpty {
                 if self.nextSequenceIndex >= self.plannedFrames.count {
                     self.finishBurstIfNeeded()
@@ -771,5 +1182,60 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
                 }
             }
         }
+    }
+}
+
+// MARK: - Preview metering
+extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
+    private func setMeteringPaused(_ paused: Bool) {
+        meterLock.lock()
+        meteringPaused = paused
+        if paused { latestPreviewStats = nil }
+        meterLock.unlock()
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        let now = ProcessInfo.processInfo.systemUptime
+        meterLock.lock()
+        let skip = meteringPaused || now - lastPreviewMeasureTime < Self.previewMeasureInterval
+        if !skip { lastPreviewMeasureTime = now }
+        meterLock.unlock()
+        guard !skip, let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+
+        // Exposure the preview frame was captured at: its EXIF attachment, else the device state.
+        var iso: Double?
+        var shutter: Double?
+        if let exif = CMGetAttachment(sampleBuffer, key: kCGImagePropertyExifDictionary, attachmentModeOut: nil) as? [String: Any] {
+            iso = (exif[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.doubleValue
+            shutter = (exif[kCGImagePropertyExifExposureTime as String] as? NSNumber)?.doubleValue
+        }
+        if iso == nil || shutter == nil, let device = videoDeviceInput?.device {
+            iso = iso ?? Double(device.iso)
+            shutter = shutter ?? device.exposureDuration.seconds
+        }
+        guard let iso, let shutter, iso > 0, shutter > 0 else { return }
+
+        let format = CVPixelBufferGetPixelFormatType(buffer)
+        let videoRange = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        guard format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange || videoRange else { return }
+        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) else { return }
+        let width = CVPixelBufferGetWidthOfPlane(buffer, 0)
+        let height = CVPixelBufferGetHeightOfPlane(buffer, 0)
+        let step = max(4, max(width, height) / 240)
+        guard let stats = PreviewLumaStats.compute(luma: base.assumingMemoryBound(to: UInt8.self),
+                                                   width: width, height: height,
+                                                   bytesPerRow: CVPixelBufferGetBytesPerRowOfPlane(buffer, 0),
+                                                   step: step,
+                                                   blackCode: videoRange ? 16 : 0,
+                                                   whiteCode: videoRange ? 235 : 255,
+                                                   iso: iso, shutter: shutter, timestamp: now) else { return }
+        meterLock.lock()
+        let refresh = !meteringPaused && now - lastPlanRefreshTime >= Self.planRefreshInterval
+        if !meteringPaused { latestPreviewStats = stats }
+        if refresh { lastPlanRefreshTime = now }
+        meterLock.unlock()
+        if refresh { refreshNightPlan() }
     }
 }

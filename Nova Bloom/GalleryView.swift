@@ -9,6 +9,8 @@ import SwiftUI
 import CoreData
 import UIKit
 import ImageIO
+import UniformTypeIdentifiers
+import PhotosUI
 
 struct GalleryView: View {
     @Environment(\.managedObjectContext) private var viewContext
@@ -21,6 +23,9 @@ struct GalleryView: View {
     )
     private var sessions: FetchedResults<BurstSession>
 
+    @State private var showingImporter = false
+    @State private var importMessage: String?
+
     var body: some View {
         NavigationView {
             List {
@@ -32,13 +37,40 @@ struct GalleryView: View {
                 .onDelete(perform: deleteSessions)
             }
             .navigationTitle("Bursts")
-            .toolbar { EditButton() }
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button { showingImporter = true } label: {
+                        Label("Import", systemImage: "square.and.arrow.down")
+                    }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) { EditButton() }
+                ToolbarItem(placement: .principal) { ProcessingQueueStatusView() }
+            }
+            .fileImporter(isPresented: $showingImporter,
+                          allowedContentTypes: [.folder]) { result in
+                switch result {
+                case .success(let url):
+                    do {
+                        _ = try BurstImporter.importBurst(from: url, in: viewContext)
+                        importMessage = "Burst imported."
+                    } catch {
+                        importMessage = "Import failed: \(error.localizedDescription)"
+                    }
+                case .failure(let error):
+                    importMessage = "Import failed: \(error.localizedDescription)"
+                }
+            }
+            .alert("Import", isPresented: Binding(get: { importMessage != nil },
+                                                  set: { if !$0 { importMessage = nil } }),
+                   actions: { Button("OK", role: .cancel) {} },
+                   message: { Text(importMessage ?? "") })
         }
     }
 
     private func deleteSessions(at offsets: IndexSet) {
         for idx in offsets {
             let session = sessions[idx]
+            FrameStore.deleteFiles(for: session)
             viewContext.delete(session)
         }
         try? viewContext.save()
@@ -48,8 +80,24 @@ struct GalleryView: View {
 struct BurstRow: View {
     @ObservedObject var session: BurstSession
 
+    private var scene: SceneInfo? {
+        session.id.flatMap { SceneCorpus.load(burstID: $0) }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
+            if let scene, !scene.name.isEmpty {
+                Text(scene.name).font(.headline)
+            }
+            HStack(spacing: 6) {
+                if let lux = scene?.approxLux {
+                    badge(String(format: "%g lux", lux))
+                }
+                if let scene {
+                    badge(scene.tripod ? "Tripod" : "Handheld")
+                    if scene.hasMotion { badge("Motion") }
+                }
+            }
             Text(session.timestamp ?? Date(), style: .date)
                 .font(.headline)
             Text(session.timestamp ?? Date(), style: .time)
@@ -62,6 +110,15 @@ struct BurstRow: View {
     }
 }
 
+private func badge(_ text: String) -> some View {
+    Text(text)
+        .font(.caption2)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(Color.accentColor.opacity(0.15))
+        .cornerRadius(6)
+}
+
 struct BurstDetailView: View {
     @ObservedObject var session: BurstSession
     @Environment(\.managedObjectContext) private var viewContext
@@ -70,7 +127,9 @@ struct BurstDetailView: View {
     @State private var exportFolderURL: URL?
     @State private var exportErrorMessage: String?
     @State private var showingProcessingSettings = false
+    @State private var savedMessage: String?
     @StateObject private var processingController: BurstProcessingController
+    @EnvironmentObject private var queue: ProcessingQueue
 
     init(session: BurstSession) {
         _session = ObservedObject(initialValue: session)
@@ -115,7 +174,8 @@ struct BurstDetailView: View {
     var body: some View {
         List {
             Section(header: Text("Processing")) {
-                let previewURL = processingController.lastResult?.previewURL ?? processedOutputs.first?.previewFileURL
+                let job = session.id.flatMap { queue.job(forBurst: $0) }
+                let previewURL = job?.previewURL ?? processingController.lastResult?.previewURL ?? processedOutputs.first?.previewFileURL
                 if let url = previewURL,
                    let uiImage = UIImage(contentsOfFile: url.path) {
                     Image(uiImage: uiImage)
@@ -128,20 +188,22 @@ struct BurstDetailView: View {
                         .foregroundColor(.secondary)
                 }
 
-                Text(processingController.progress.message)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-
-                if processingController.isProcessing {
-                    ProgressView()
+                // Processing runs in the app-wide queue, so it continues when you leave this screen.
+                if let job {
+                    Text(job.progress.message)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                if let job, !job.state.isFinished {
+                    ProgressView(value: job.fraction)
                     Button(role: .destructive) {
-                        processingController.cancelProcessing()
+                        queue.cancel(jobID: job.id)
                     } label: {
                         Label("Cancel Processing", systemImage: "xmark.circle")
                     }
                 } else {
                     Button {
-                        processingController.process(burst: session)
+                        queue.enqueue(burst: session, settings: processingController.settings)
                     } label: {
                         Label("Process Burst", systemImage: "sparkles")
                     }
@@ -149,6 +211,16 @@ struct BurstDetailView: View {
 
                 Button("Processing Settings") {
                     showingProcessingSettings = true
+                }
+            }
+
+            if let burstID = session.id {
+                SceneEditorSection(burstID: burstID)
+            }
+
+            Section(header: Text("Compare")) {
+                NavigationLink("A/B Viewer") {
+                    CompareView(sources: CompareSource.sources(for: session))
                 }
             }
 
@@ -164,6 +236,9 @@ struct BurstDetailView: View {
                         VStack(alignment: .leading, spacing: 6) {
                             Text((output.createdAt ?? Date()), style: .date)
                                 .font(.headline)
+                            if let note = output.notes, !note.isEmpty {
+                                Text(note).font(.caption).foregroundColor(.secondary)
+                            }
                             Text(output.settingsSummary)
                                 .font(.subheadline)
                                 .foregroundColor(.secondary)
@@ -176,6 +251,20 @@ struct BurstDetailView: View {
                                     Label("Share Tone-Mapped", systemImage: "square.and.arrow.up")
                                 }
                                 .font(.caption)
+                                Button {
+                                    Task {
+                                        do {
+                                            try await PhotoLibrarySaver.save(url: toneURL)
+                                            savedMessage = "Saved to Photos"
+                                        } catch {
+                                            savedMessage = "Save failed: \(error.localizedDescription)"
+                                        }
+                                    }
+                                } label: {
+                                    Label("Save to Photos", systemImage: "square.and.arrow.down")
+                                }
+                                .font(.caption)
+                                .buttonStyle(.borderless)
                             }
 
                             if let linearURL = output.linearFileURL {
@@ -183,6 +272,11 @@ struct BurstDetailView: View {
                                     .font(.caption2)
                                     .foregroundColor(.secondary)
                             }
+
+                            NavigationLink("Stats") {
+                                OutputStatsView(session: session, output: output)
+                            }
+                            .font(.caption)
                         }
                         .swipeActions(edge: .trailing) {
                             Button(role: .destructive) {
@@ -254,6 +348,10 @@ struct BurstDetailView: View {
         .sheet(isPresented: $showingProcessingSettings) {
             ProcessingSettingsView(settings: $processingController.settings)
         }
+        .alert("Photos", isPresented: Binding(
+            get: { savedMessage != nil },
+            set: { _ in savedMessage = nil }
+        ), actions: { Button("OK", role: .cancel) {} }, message: { Text(savedMessage ?? "") })
         .alert("Export Failed", isPresented: Binding(
             get: { exportErrorMessage != nil },
             set: { _ in exportErrorMessage = nil }
@@ -322,6 +420,124 @@ struct BurstDetailView: View {
     }
 }
 
+struct SceneEditorSection: View {
+    let burstID: UUID
+
+    @State private var scene = SceneInfo()
+    @State private var luxText = ""
+    @State private var loaded = false
+    @State private var pendingKind: BaselineAttachment.Kind = .appleNightOff
+    @State private var showingImporter = false
+    @State private var errorMessage: String?
+    @State private var photoItem: PhotosPickerItem?
+    @State private var showingPhotoPicker = false
+
+    var body: some View {
+        Section(header: Text("Scene"),
+                footer: Text("Saved as scene.json with the burst and included in exports.")) {
+            TextField("Scene name", text: $scene.name)
+            TextField("Approx. lux (optional)", text: $luxText)
+                .keyboardType(.decimalPad)
+            Toggle("Tripod", isOn: $scene.tripod)
+            Toggle("Subject / scene motion", isOn: $scene.hasMotion)
+            TextField("Notes", text: $scene.notes, axis: .vertical)
+                .lineLimit(1...4)
+
+            ForEach(scene.baselineFiles) { baseline in
+                HStack {
+                    VStack(alignment: .leading) {
+                        Text(baseline.kind.title).font(.subheadline)
+                        Text(baseline.filename).font(.caption).foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Button(role: .destructive) {
+                        try? SceneCorpus.removeBaseline(baseline, burstID: burstID)
+                        scene.baselineFiles.removeAll { $0.id == baseline.id }
+                    } label: { Image(systemName: "trash") }
+                    .buttonStyle(.borderless)
+                }
+            }
+            Menu {
+                ForEach(BaselineAttachment.Kind.allCases) { kind in
+                    Menu(kind.title) {
+                        Button {
+                            pendingKind = kind
+                            showingPhotoPicker = true
+                        } label: { Label("From Photos", systemImage: "photo.on.rectangle") }
+                        Button {
+                            pendingKind = kind
+                            showingImporter = true
+                        } label: { Label("From Files", systemImage: "folder") }
+                    }
+                }
+            } label: {
+                Label("Import baseline", systemImage: "photo.badge.plus")
+            }
+        }
+        .onAppear {
+            guard !loaded else { return }
+            scene = SceneCorpus.load(burstID: burstID) ?? SceneInfo()
+            luxText = scene.approxLux.map { String($0) } ?? ""
+            loaded = true
+        }
+        .onChange(of: scene) { newValue in
+            guard loaded else { return }
+            try? SceneCorpus.save(newValue, burstID: burstID)
+        }
+        .onChange(of: luxText) { text in
+            let value = Double(text.replacingOccurrences(of: ",", with: "."))
+            if scene.approxLux != value { scene.approxLux = value }
+        }
+        // .current keeps the original file (HEIC stays HEIC) instead of a transcoded JPEG.
+        .photosPicker(isPresented: $showingPhotoPicker, selection: $photoItem,
+                      matching: .images, preferredItemEncoding: .current)
+        .onChange(of: photoItem) { item in
+            guard let item else { return }
+            photoItem = nil
+            Task { await importFromPhotos(item) }
+        }
+        .fileImporter(isPresented: $showingImporter,
+                      allowedContentTypes: [.image, .rawImage, .data]) { result in
+            switch result {
+            case .success(let url):
+                do {
+                    try SceneCorpus.importBaseline(from: url, kind: pendingKind, burstID: burstID)
+                    scene = SceneCorpus.load(burstID: burstID) ?? scene
+                } catch {
+                    errorMessage = error.localizedDescription
+                }
+            case .failure(let error):
+                errorMessage = error.localizedDescription
+            }
+        }
+        .alert("Baseline", isPresented: Binding(get: { errorMessage != nil },
+                                                set: { if !$0 { errorMessage = nil } }),
+               actions: { Button("OK", role: .cancel) {} },
+               message: { Text(errorMessage ?? "") })
+    }
+}
+
+extension SceneEditorSection {
+    /// Copies the picked photo's original file into the burst's baselines folder.
+    fileprivate func importFromPhotos(_ item: PhotosPickerItem) async {
+        do {
+            guard let data = try await item.loadTransferable(type: Data.self) else {
+                errorMessage = "Could not read the photo."
+                return
+            }
+            let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "heic"
+            let temp = FileManager.default.temporaryDirectory
+                .appendingPathComponent("\(pendingKind.rawValue)-\(Int(Date().timeIntervalSince1970)).\(ext)")
+            try data.write(to: temp)
+            defer { try? FileManager.default.removeItem(at: temp) }
+            try SceneCorpus.importBaseline(from: temp, kind: pendingKind, burstID: burstID)
+            scene = SceneCorpus.load(burstID: burstID) ?? scene
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
 struct FolderExportPicker: UIViewControllerRepresentable {
     let url: URL
     let onDismiss: () -> Void
@@ -378,7 +594,7 @@ struct ThumbnailView: View {
     private func loadThumbnail() {
         DispatchQueue.global(qos: .userInitiated).async {
             guard !path.isEmpty else { return }
-            let url = URL(fileURLWithPath: path)
+            let url = FrameStore.resolve(path)
             if let data = try? Data(contentsOf: url),
                let img = UIImage(data: data) {
                 DispatchQueue.main.async { self.uiImage = img }

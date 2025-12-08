@@ -1,0 +1,128 @@
+//
+//  FullResRenderer.swift
+//  Nova Bloom
+//
+//  Phase 6 entry point: merged full-resolution CFA -> demosaic -> colour/WB -> denoise -> tone ->
+//  16-bit Display P3 HEIC/JPEG/TIFF (+ optional Photos). Stages live in Render/.
+//
+
+import Foundation
+
+enum FullResRenderer {
+    /// Synchronous entry point (signature fixed by the merge). Uses Metal when possible by bridging to
+    /// the async path from a background thread; on the main thread (where waiting would deadlock the
+    /// app-active check) it renders on the CPU. Prefer `renderAsync` from async code.
+    static func render(merged: MergedCFA,
+                       info: BayerFrameInfo,
+                       settings: ProcessingSettings,
+                       orientation: Int32,
+                       directory: URL,
+                       label: String) throws -> FullResRenderOutput {
+        if Thread.isMainThread || MetalContext.shared == nil {
+            return try renderCPU(merged: merged, info: info, settings: settings, orientation: orientation,
+                                 directory: directory, label: label)
+        }
+        let box = ResultBox()
+        let semaphore = DispatchSemaphore(value: 0)
+        Task.detached {
+            do {
+                box.result = .success(try await renderAsync(merged: merged, info: info, settings: settings,
+                                                            orientation: orientation, directory: directory, label: label))
+            } catch { box.result = .failure(error) }
+            semaphore.signal()
+        }
+        semaphore.wait()
+        return try box.result!.get()
+    }
+
+    private final class ResultBox: @unchecked Sendable { var result: Result<FullResRenderOutput, Error>? }
+
+    static func renderAsync(merged: MergedCFA,
+                            info: BayerFrameInfo,
+                            settings: ProcessingSettings,
+                            orientation: Int32,
+                            directory: URL,
+                            label: String,
+                            superRes: SuperResResult? = nil) async throws -> FullResRenderOutput {
+        let (plan, params) = try prepare(merged: merged, info: info, settings: settings)
+        var images: RenderedImages?
+        if let ctx = MetalContext.shared {
+            do {
+                let out = try await MetalRenderer(context: ctx).render(samples: merged.samples, variance: merged.variance,
+                                                                         plan: plan, params: params, superRes: superRes)
+                images = RenderedImages(width: plan.width, height: plan.height, tone: out.tone, linear: out.linear, plan: plan)
+            } catch {
+                if AppActivity.isGPUNotPermitted(error) || error is CancellationError { throw error }
+                images = nil     // fall back to the CPU reference
+            }
+        }
+        if images == nil {
+            images = RenderPipelineCPU.render(samples: merged.samples, variance: merged.variance, plan: plan, params: params,
+                                              superRes: superRes?.planes())
+        }
+        return try finalize(images!, settings: settings, orientation: orientation, directory: directory, label: label)
+    }
+
+    static func renderCPU(merged: MergedCFA, info: BayerFrameInfo, settings: ProcessingSettings,
+                          orientation: Int32, directory: URL, label: String) throws -> FullResRenderOutput {
+        let (plan, params) = try prepare(merged: merged, info: info, settings: settings)
+        let images = RenderPipelineCPU.render(samples: merged.samples, variance: merged.variance, plan: plan, params: params)
+        return try finalize(images, settings: settings, orientation: orientation, directory: directory, label: label)
+    }
+
+    private static func prepare(merged: MergedCFA, info: BayerFrameInfo,
+                                settings: ProcessingSettings) throws -> (RenderPlan, RenderParams) {
+        guard let plan = RenderAnalysis.plan(samples: merged.samples, variance: merged.variance,
+                                             width: merged.width, height: merged.height, pattern: merged.pattern,
+                                             asShotNeutral: info.asShotNeutral,
+                                             colorMatrix1: info.colorMatrix1, colorMatrix2: info.colorMatrix2,
+                                             settings: settings) else {
+            throw NSError(domain: "FullResRenderer", code: -1,
+                          userInfo: [NSLocalizedDescriptionKey: "Invalid merged mosaic (pattern \(merged.pattern), \(merged.width)x\(merged.height))"])
+        }
+        if ProcessInfo.processInfo.environment["NOVA_DEBUG"] != nil {
+            print(String(format: "render plan: asShot %@ -> neutral %@ (%.0f K), offsets %@, auto gain %.1f, gain %.1f, snr %.3f, lowLight %.2f",
+                         info.asShotNeutral.map { String(format: "%.4f", $0) }.joined(separator: ","),
+                         plan.neutral.map { String(format: "%.4f", $0) }.joined(separator: ","), plan.temperature,
+                         plan.blackOffsets.map { String(format: "%.5f", $0) }.joined(separator: ","),
+                         plan.autoExposureGain, plan.exposureGain, plan.snr, plan.lowLight))
+        }
+        var params = RenderParams(settings: settings)
+        params.lowLight = settings.lowLightDenoise ? plan.lowLight : 0
+        return (plan, params)
+    }
+
+    private static func finalize(_ images: RenderedImages, settings: ProcessingSettings, orientation: Int32,
+                                 directory: URL, label: String) throws -> FullResRenderOutput {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let output = try OutputWriter.writeAll(images, settings: settings, orientation: orientation,
+                                               directory: directory, label: label)
+        if settings.saveToPhotos, let url = output.toneMappedURL {
+            // Fire and forget: the permission prompt must not block rendering; failures are logged.
+            Task.detached {
+                do { try await PhotoLibrarySaver.save(url: url) }
+                catch { NSLog("Save to Photos failed: \(error.localizedDescription)") }
+            }
+        }
+        return output
+    }
+}
+
+/// CPU reference of the whole chain (also the fallback without Metal).
+enum RenderPipelineCPU {
+    static func render(samples: [Float], variance: [Float], plan: RenderPlan, params: RenderParams,
+                       superRes: SRPlanes? = nil) -> RenderedImages {
+        var demosaiced = DemosaicCPU.run(samples: samples, variance: variance, plan: plan)
+        if let superRes { SuperResolution.blend(&demosaiced, with: superRes, plan: plan) }
+        if params.lowLight > 0.001 { demosaiced = LowLightCPU.run(demosaiced, strength: params.lowLight, exposureCompensation: params.exposureEV) }
+        let denoised = DenoiseCPU.denoise(demosaiced, params: params)
+        let low = TonePlanner.lowLuma(denoised, matrix: plan.camToP3)
+        let gain = TonePlanner.gainMap(low: low, params: params)
+        var params = params
+        params.blackPoint = TonePlanner.blackPoint(low: low)
+        let tone = PixelBuffer16(width: plan.width, height: plan.height)
+        let lin = PixelBuffer16(width: plan.width, height: plan.height)
+        TonePlanner.apply(denoised, matrix: plan.camToP3, gainMap: gain, params: params, tone: tone, linear: lin)
+        return RenderedImages(width: plan.width, height: plan.height, tone: tone, linear: lin, plan: plan)
+    }
+}

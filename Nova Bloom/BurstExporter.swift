@@ -75,6 +75,10 @@ struct BurstExporter {
         let manualShutter: Double?
         let darkFrameURL: String?
         let motionLog: String?
+        let captureMode: String?
+        let notes: String?
+        let evSchedule: String?
+        let exposurePlanJSON: String?
         let frames: [FrameSnapshot]
         let plan: [PlanRecord]?
     }
@@ -88,6 +92,7 @@ struct BurstExporter {
         let isRaw: Bool
         let focusDistance: Double
         let role: String
+        let timestamp: Date?
     }
 
     private struct ExportPlanSnapshot: Codable {
@@ -104,7 +109,7 @@ struct BurstExporter {
             .sorted { $0.sequenceIndex < $1.sequenceIndex }
             .compactMap { photo -> FrameSnapshot? in
                 guard let path = photo.fileURL, !path.isEmpty else { return nil }
-                let url = URL(fileURLWithPath: path)
+                let url = FrameStore.resolve(path)
                 let role = photo.captureRole ?? "anchor"
                 return FrameSnapshot(index: Int(photo.sequenceIndex),
                                      sourceURL: url,
@@ -113,7 +118,8 @@ struct BurstExporter {
                                      evBias: photo.evBias,
                                      isRaw: photo.isRaw,
                                      focusDistance: photo.focusDistance,
-                                     role: role)
+                                     role: role,
+                                     timestamp: photo.timestamp)
             }
         guard let burstID = session.id,
               let timestamp = session.timestamp else {
@@ -142,6 +148,10 @@ struct BurstExporter {
                              manualShutter: session.manualShutter > 0 ? session.manualShutter : nil,
                              darkFrameURL: session.darkFrameURL,
                              motionLog: session.motionLog,
+                             captureMode: session.captureMode,
+                             notes: session.notes,
+                             evSchedule: session.evSchedule,
+                             exposurePlanJSON: session.exposurePlan,
                              frames: frames,
                              plan: planRecords)
     }
@@ -169,11 +179,23 @@ struct BurstExporter {
                 try fm.removeItem(at: destination)
             }
             try fm.copyItem(at: frame.sourceURL, to: destination)
+
+            // Raw CFA plane and per-frame JSON sidecar, when present next to the DNG.
+            let base = frame.sourceURL.deletingPathExtension()
+            let destBase = destination.deletingPathExtension()
+            for sidecarExt in ["cfa", "json"] {
+                let src = base.appendingPathExtension(sidecarExt)
+                if fm.fileExists(atPath: src.path) {
+                    let dst = destBase.appendingPathExtension(sidecarExt)
+                    try? fm.removeItem(at: dst)
+                    try? fm.copyItem(at: src, to: dst)
+                }
+            }
         }
 
         var darkFrameFilename: String?
         if let darkPath = snapshot.darkFrameURL {
-            let source = URL(fileURLWithPath: darkPath)
+            let source = FrameStore.resolve(darkPath)
             if fm.fileExists(atPath: source.path) {
                 let ext = source.pathExtension.isEmpty ? "dng" : source.pathExtension
                 let destination = baseDir.appendingPathComponent("dark_frame.\(ext)")
@@ -218,6 +240,93 @@ struct BurstExporter {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(manifest).write(to: manifestURL)
+        try appendCorpusFiles(snapshot, to: baseDir)
         return baseDir
+    }
+
+    // MARK: - Corpus export (index, scene.json, baselines, capture manifest)
+
+    /// Row-level description of a burst, used by `BurstImporter` to recreate Core Data rows.
+    struct ExportIndex: Codable {
+        struct Photo: Codable {
+            let index: Int
+            let filename: String
+            let iso: Double
+            let exposure: Double
+            let evBias: Double
+            let isRaw: Bool
+            let focusDistance: Double
+            let role: String
+            let timestamp: Date?
+        }
+        var version: Int = 1
+        let burstID: UUID
+        let timestamp: Date
+        let deviceModel: String?
+        let totalFrames: Int
+        let highlightFrames: Int
+        let highlightExposureBias: Double
+        let manualISO: Double?
+        let manualShutter: Double?
+        let captureMode: String?
+        let notes: String?
+        let evSchedule: String?
+        let exposurePlan: String?
+        let motionLog: String?
+        let photos: [Photo]
+    }
+
+    static let indexFilename = "export_index.json"
+
+    private static func appendCorpusFiles(_ snapshot: BurstSnapshot, to baseDir: URL) throws {
+        let fm = FileManager.default
+        let burstDir = FrameStore.burstDirectory(id: snapshot.id)
+
+        // Prefer the capture-side manifest.json / scene.json / motion.json when they exist.
+        for name in ["manifest.json", "scene.json", "motion.json"] {
+            let src = burstDir.appendingPathComponent(name)
+            if fm.fileExists(atPath: src.path) {
+                let dst = baseDir.appendingPathComponent(name)
+                try? fm.removeItem(at: dst)
+                try fm.copyItem(at: src, to: dst)
+            }
+        }
+        let baselines = SceneCorpus.baselinesDirectory(burstID: snapshot.id)
+        if fm.fileExists(atPath: baselines.path) {
+            let dst = baseDir.appendingPathComponent("baselines", isDirectory: true)
+            try? fm.removeItem(at: dst)
+            try fm.copyItem(at: baselines, to: dst)
+        }
+
+        let photos = snapshot.frames.map { frame -> ExportIndex.Photo in
+            let ext = frame.sourceURL.pathExtension.isEmpty ? "dng" : frame.sourceURL.pathExtension
+            return ExportIndex.Photo(index: frame.index,
+                                     filename: String(format: "frame_%03d.%@", frame.index, ext),
+                                     iso: frame.iso,
+                                     exposure: frame.exposure,
+                                     evBias: frame.evBias,
+                                     isRaw: frame.isRaw,
+                                     focusDistance: frame.focusDistance,
+                                     role: frame.role,
+                                     timestamp: frame.timestamp)
+        }
+        let index = ExportIndex(burstID: snapshot.id,
+                                timestamp: snapshot.timestamp,
+                                deviceModel: snapshot.deviceModel,
+                                totalFrames: snapshot.totalFrames,
+                                highlightFrames: snapshot.highlightFrames,
+                                highlightExposureBias: snapshot.highlightExposureBias,
+                                manualISO: snapshot.manualISO,
+                                manualShutter: snapshot.manualShutter,
+                                captureMode: snapshot.captureMode,
+                                notes: snapshot.notes,
+                                evSchedule: snapshot.evSchedule,
+                                exposurePlan: snapshot.exposurePlanJSON,
+                                motionLog: snapshot.motionLog,
+                                photos: photos)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(index).write(to: baseDir.appendingPathComponent(indexFilename))
     }
 }

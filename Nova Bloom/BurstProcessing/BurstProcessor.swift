@@ -24,28 +24,7 @@ struct FrameSample: Identifiable {
             throw NSError(domain: "BurstProcessor", code: -1, userInfo: [NSLocalizedDescriptionKey: "Missing file URL for photo \(photo.id?.uuidString ?? "")"])
         }
         
-        let url = URL(fileURLWithPath: path)
-        if FileManager.default.fileExists(atPath: url.path) {
-            self.url = url
-        } else {
-            // Fallback: Try to find in current Documents directory
-            let filename = url.lastPathComponent
-            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-            let fallbackURL = docs.appendingPathComponent("captures", isDirectory: true).appendingPathComponent(filename)
-            
-            if FileManager.default.fileExists(atPath: fallbackURL.path) {
-                self.url = fallbackURL
-            } else {
-                // Final attempt: check root documents
-                let rootURL = docs.appendingPathComponent(filename)
-                if FileManager.default.fileExists(atPath: rootURL.path) {
-                    self.url = rootURL
-                } else {
-                    // Keep original URL so error messages are informative about the expected path
-                    self.url = url
-                }
-            }
-        }
+        self.url = FrameStore.resolve(path)
         
         self.id = photo.id ?? UUID()
         self.index = Int(photo.sequenceIndex)
@@ -73,21 +52,6 @@ struct VSTParameters: Codable, Equatable {
     let beta: Double
 }
 
-struct RadiometricFrame {
-    let sample: FrameSample
-    let image: CIImage
-    let mask: CIImage?
-    let scaleFactor: Double
-    let varianceGain: Double
-    let vst: VSTParameters
-}
-
-struct AlignedFrame {
-    let frame: RadiometricFrame
-    let warpedImage: CIImage
-    let confidenceMap: CIImage?
-}
-
 struct BurstProcessingResult {
     let previewURL: URL?
     let linearOutputURL: URL?
@@ -97,30 +61,23 @@ struct BurstProcessingResult {
 }
 
 final class BurstProcessor {
-    private let context: NSManagedObjectContext
-    private let normalizer: RadiometricNormalizer
-    private let aligner: FrameAligner
-    private let noiseModel: NoiseModel
-    private let fusionEngine: BurstFusionEngine
+    let context: NSManagedObjectContext
     private let finisher: RawFinishingPipeline
-    private let profiler = ProcessingProfiler()
+    let profiler = ProcessingProfiler()
+
+    /// Optional per-frame alignment (Phase 4). Called with the frame's position in the used
+    /// sequence and its info; nil result = identity alignment. Not called for the reference frame.
+    var alignmentProvider: BayerAlignmentProvider?
 
     init(context: NSManagedObjectContext,
-         normalizer: RadiometricNormalizer = RadiometricNormalizer(),
-         aligner: FrameAligner = FrameAligner(),
-         noiseModel: NoiseModel = NoiseModel(),
-         fusionEngine: BurstFusionEngine = BurstFusionEngine(),
          finisher: RawFinishingPipeline = RawFinishingPipeline()) {
         self.context = context
-        self.normalizer = normalizer
-        self.aligner = aligner
-        self.noiseModel = noiseModel
-        self.fusionEngine = fusionEngine
         self.finisher = finisher
     }
 
     func process(burst: BurstSession,
                  settings: ProcessingSettings = .default,
+                 alignmentProvider: BayerAlignmentProvider? = nil,
                  progress: ((BurstProcessingProgress) -> Void)? = nil) async throws -> BurstProcessingResult {
         progress?(.message("Loading frames", stage: .loading))
         let samples = try profiler.measure(.load) {
@@ -130,10 +87,19 @@ final class BurstProcessor {
             throw NSError(domain: "BurstProcessor", code: -2, userInfo: [NSLocalizedDescriptionKey: "Burst has no frames"])
         }
 
-        // For now, use a robust single-frame baseline: develop the reference
-        // frame with a high-quality RAW finishing pipeline. Multi-frame
-        // normalization/alignment/fusion are kept in the project, but are
-        // disabled until they are numerically tuned to avoid artifacts.
+        // Sensor-domain path: own decode + robust inverse-variance stack + own render. Returns nil
+        // for legacy bursts without .cfa frames (or when disabled), which use the path below.
+        if settings.useBayerMerge,
+           let result = try await processBayer(burst: burst,
+                                               samples: samples,
+                                               settings: settings,
+                                               alignmentProvider: alignmentProvider ?? self.alignmentProvider,
+                                               progress: progress) {
+            return result
+        }
+
+        // Legacy path (bursts without .cfa frames): single-frame baseline, developing the
+        // reference frame with the RAW finishing pipeline.
         let clampedReference = settings.referenceExposureIndex.clamped(max: samples.count - 1)
         let referenceSample = samples[clampedReference]
         progress?(.message("Preparing reference frame", stage: .normalizing(0.2)))
@@ -143,6 +109,10 @@ final class BurstProcessor {
             throw NSError(domain: "BurstProcessor",
                           code: -3,
                           userInfo: [NSLocalizedDescriptionKey: "Unable to load reference image"])
+        }
+
+        if settings.debugDumps {
+            finisher.writeDebugDump(baseImage, named: "decoded_reference", burstID: burst.id)
         }
 
         progress?(.message("Finishing RAW", stage: .finishing))

@@ -1,0 +1,342 @@
+//
+//  BayerPipeline.swift
+//  Nova Bloom
+//
+//  The Bayer burst pipeline without Core Data: burst folder frames -> reference selection ->
+//  alignment -> robust merge -> render. `BurstProcessor.processBayer` (app) and the `nbproc`
+//  command-line tool (tools/nbproc, runs on the Mac against bursts pulled from the phone) both
+//  call `run`, so what is tuned on the Mac is exactly what ships.
+//
+
+import Foundation
+
+/// Plug-in point for Phase 4: returns the alignment of frame `n` (position among the used frames)
+/// relative to the reference, or nil for identity.
+typealias BayerAlignmentProvider = (Int, BayerFrameInfo) async -> AlignmentField?
+
+/// A frame that has a .cfa plane and a usable sidecar.
+struct BayerBurstFrame {
+    let index: Int
+    let info: BayerFrameInfo
+    let cfaURL: URL
+    let dngURL: URL
+}
+
+struct BayerPipelineOutput {
+    var stack: FullResRenderOutput?
+    var single: FullResRenderOutput?
+    /// Half-resolution fallback render (fullResolution off or renderer unavailable).
+    var halfRes: RawRenderer.Output?
+    var reference: BayerBurstFrame
+    var framesMerged: Int
+    var meanEffectiveN: Double
+    var notes: String
+    /// Merged mosaic as a DNG (settings.writeMergedDNG), editable in Photos / Lightroom.
+    var mergedDNG: URL?
+}
+
+enum BayerPipeline {
+    /// Loads sidecars of every frame_NNN.json in a burst directory (no Core Data).
+    static func loadFrames(directory: URL) -> [BayerBurstFrame] {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        let samples: [(Int, URL)] = names.compactMap { name in
+            guard name.hasPrefix("frame_"), name.hasSuffix(".json"),
+                  let index = Int(name.dropFirst(6).dropLast(5)) else { return nil }
+            let dng = directory.appendingPathComponent(name).deletingPathExtension().appendingPathExtension("dng")
+            return (index, dng)
+        }.sorted { $0.0 < $1.0 }
+        return loadFrames(samples: samples)
+    }
+
+    /// `samples`: (sequence index, DNG url); the sidecar and .cfa live next to the DNG.
+    static func loadFrames(samples: [(Int, URL)]) -> [BayerBurstFrame] {
+        let decoder = JSONDecoder()
+        var frames: [BayerBurstFrame] = []
+        for (index, url) in samples {
+            let dir = url.deletingLastPathComponent()
+            let sidecar = url.deletingPathExtension().appendingPathExtension("json")
+            guard let data = try? Data(contentsOf: sidecar),
+                  let record = try? decoder.decode(CaptureFrameRecord.self, from: data),
+                  let info = BayerFrameInfo.make(from: record),
+                  let cfaName = record.pixelBuffer.cfaFile else { continue }
+            let cfaURL = dir.appendingPathComponent(cfaName)
+            guard FileManager.default.fileExists(atPath: cfaURL.path) else { continue }
+            frames.append(BayerBurstFrame(index: index, info: info, cfaURL: cfaURL, dngURL: url))
+        }
+        return frames
+    }
+
+    /// Returns nil when there are no usable Bayer frames.
+    static func run(frames inputFrames: [BayerBurstFrame],
+                    settings: ProcessingSettings,
+                    calibration: NoiseCalibration?,
+                    profiler: ProcessingProfiler,
+                    directory: URL,
+                    alignmentProvider: BayerAlignmentProvider? = nil,
+                    progress: ((BurstProcessingProgress) -> Void)? = nil) async throws -> BayerPipelineOutput? {
+        var frames = inputFrames
+        guard let first = frames.first else { return nil }
+        // Keep only frames with the same geometry/pattern as the first.
+        frames = frames.filter {
+            $0.info.bufferWidth == first.info.bufferWidth && $0.info.bufferHeight == first.info.bufferHeight &&
+            $0.info.activeWidth == first.info.activeWidth && $0.info.activeHeight == first.info.activeHeight &&
+            $0.info.pattern == first.info.pattern
+        }
+        guard CFALayout.offsets(pattern: first.info.pattern) != nil else { return nil }
+
+        // Phase 4: with alignment on, the reference is the sharpest of the first 3 frames
+        // and every other frame is registered to it per tile (gyro only seeds the search).
+        let aligning = settings.alignFrames && alignmentProvider == nil && frames.count > 1
+        var refPyramid: LumaPyramid?
+        var gyroSamples: [GyroSample] = []
+        var refPos = min(max(settings.referenceExposureIndex, 0), frames.count - 1)
+        if aligning {
+            progress?(.message("Selecting reference frame", stage: .aligning(0)))
+            var pyramids: [LumaPyramid] = []
+            for frame in frames.prefix(3) {
+                guard let data = try? Data(contentsOf: frame.cfaURL, options: .mappedIfSafe),
+                      let pyramid = LumaPyramid.make(cfaData: data, info: frame.info) else { continue }
+                pyramids.append(pyramid)
+            }
+            if pyramids.count == min(3, frames.count) {
+                refPos = ReferenceSelector.select(from: pyramids, limit: 3)
+                refPyramid = pyramids[refPos]
+            }
+            let motionURL = frames[0].cfaURL.deletingLastPathComponent().appendingPathComponent("motion.json")
+            if let data = try? Data(contentsOf: motionURL) { gyroSamples = GyroSeed.decodeSamples(data) }
+        }
+        let reference = frames[refPos]
+        let refScale = max(1e-9, reference.info.exposure * reference.info.iso)
+
+        // Per-burst hot pixels, folded into the calibration's hot-pixel list that both stackers repair.
+        var calibration = calibration
+        var hotPixelCount = 0
+        if settings.removeHotPixels {
+            progress?(.message("Finding hot pixels", stage: .loading))
+            let hot = profiler.measure(.load) { HotPixelDetector.detect(frames: frames) }
+            hotPixelCount = hot.count
+            if !hot.isEmpty {
+                let info = reference.info
+                if var cal = calibration, cal.width == info.bufferWidth, cal.height == info.bufferHeight {
+                    cal.hotPixels = Array(Set(cal.hotPixels).union(hot)).sorted()
+                    calibration = cal
+                } else {
+                    calibration = NoiseCalibration(deviceIdentifier: "burst", width: info.bufferWidth,
+                                                   height: info.bufferHeight, cfaPattern: info.pattern,
+                                                   entries: [], hotPixels: hot)
+                }
+            }
+        }
+
+        // No lens-covered calibration for this ISO: read the pedestal per CFA position from the burst.
+        if calibration?.entries.isEmpty ?? true, let black = BlackLevelEstimator.estimate(frames: frames) {
+            let info = reference.info
+            let entry = NoiseCalibrationEntry(iso: info.iso, shutter: info.exposure, blackMean: black,
+                                              readNoiseVariance: [0, 0, 0, 0], noiseProfile: nil)
+            if var cal = calibration {
+                cal.entries = [entry]
+                calibration = cal
+            } else {
+                calibration = NoiseCalibration(deviceIdentifier: "burst", width: info.bufferWidth,
+                                               height: info.bufferHeight, cfaPattern: info.pattern,
+                                               entries: [entry], hotPixels: [])
+            }
+        }
+
+        func makeStacker() -> BayerStacker {
+            if let ctx = MetalContext.shared { return MetalBayerStacker(context: ctx, calibration: calibration) }
+            return CPUBayerStacker(calibration: calibration)
+        }
+        let stacker = makeStacker()
+
+        // The reference is decoded first and stays resident: it merges at identity and is the
+        // yardstick of the outlier test for every other frame.
+        progress?(.message("Stacking reference frame", stage: .fusing(0)))
+        let referenceCFA = try Data(contentsOf: reference.cfaURL, options: .mappedIfSafe)
+        try await profiler.measureAsync(.fuse) {
+            try await stacker.setReference(cfa: referenceCFA, info: reference.info)
+        }
+        let robustness: Double? = settings.motionRobustness > 0 ? settings.motionRobustness : nil
+        // Partial correction (gain^0.6): full correction quadruples corner noise and looks flatter than
+        // Apple's renders, which keep some fall-off (stock shot: corners at 0.16 of the centre).
+        let vignette = VignetteRadial.load(dngURL: reference.dngURL)?.scaled(strength: 0.6)
+
+        // Experimental super-resolution (SuperResolution.swift): consumes the same frames and alignment
+        // fields as the merge; a failure only drops the feature, never the stack.
+        var resolver: MetalSuperResolver?
+        var superNote = ""
+        if settings.superResolution {
+            if let ctx = MetalContext.shared {
+                let extraHot = settings.removeHotPixels
+                    ? profiler.measure(.load) { HotPixelDetector.detect(frames: frames, maxSamples: 12, sigmas: 3.5) } : []
+                let candidate = MetalSuperResolver(context: ctx, calibration: calibration, vignette: vignette,
+                                                   extraHotPixels: extraHot)
+                do {
+                    try await profiler.measureAsync(.fuse) { try await candidate.setReference(cfa: referenceCFA, info: reference.info) }
+                    resolver = candidate
+                } catch is CancellationError { throw CancellationError() } catch {
+                    superNote = "; super-resolution failed: \(error.localizedDescription)"
+                }
+            } else {
+                superNote = "; super-resolution needs Metal"
+            }
+        }
+
+        let others = frames.enumerated().filter { $0.offset != refPos }
+        for (done, entry) in others.enumerated() {
+            let (n, frame) = entry
+            try Task.checkCancellation()
+            progress?(.message("Stacking frame \(done + 2) of \(frames.count)",
+                               stage: .fusing(Double(done + 1) / Double(frames.count))))
+
+            let cfa = try Data(contentsOf: frame.cfaURL, options: .mappedIfSafe)
+            var field: AlignmentField?
+            if let alignmentProvider {
+                field = try await profiler.measureAsync(.align) { await alignmentProvider(n, frame.info) }
+            } else if let refPyramid, let moving = LumaPyramid.make(cfaData: cfa, info: frame.info) {
+                progress?(.message("Aligning frame \(done + 2) of \(frames.count)",
+                                   stage: .aligning(Double(done) / Double(frames.count))))
+                let info = frame.info
+                let refTime = reference.info.photoTimestamp
+                let samples = gyroSamples
+                field = profiler.measure(.align) {
+                    let seed = GyroSeed.make(samples: samples, referenceTime: refTime,
+                                             frameTime: info.photoTimestamp,
+                                             focalLengthPx: GyroSeed.focalLengthPx(equivalent35mm: 24,
+                                                                                   imageWidth: refPyramid.levels[0].width,
+                                                                                   imageHeight: refPyramid.levels[0].height),
+                                             width: refPyramid.levels[0].width,
+                                             height: refPyramid.levels[0].height)
+                    return BurstAligner.align(reference: refPyramid, moving: moving, seed: seed,
+                                              noiseVariance: refPyramid.expectedNoiseVariance(info: reference.info))
+                }
+            }
+            try Task.checkCancellation()
+
+            let gain = refScale / max(1e-9, frame.info.exposure * frame.info.iso)
+            try await profiler.measureAsync(.fuse) {
+                try await stacker.add(cfa: cfa, info: frame.info, gain: gain, field: field, robustness: robustness)
+                if let active = resolver {
+                    do { try await active.add(cfa: cfa, info: frame.info, gain: gain, field: field, robustness: robustness) }
+                    catch is CancellationError { throw CancellationError() }
+                    catch { resolver = nil; superNote = "; super-resolution failed: \(error.localizedDescription)" }
+                }
+            }
+        }
+        try Task.checkCancellation()
+
+        progress?(.message("Finalizing merge", stage: .fusing(1.0)))
+        var merged = try await stacker.finalize()
+        var superRes: SuperResResult?
+        if let active = resolver {
+            do { superRes = try await profiler.measureAsync(.fuse) { try await active.finalize() } }
+            catch is CancellationError { throw CancellationError() }
+            catch { superNote = "; super-resolution failed: \(error.localizedDescription)" }
+            resolver = nil
+        }
+        // Unique per run: outputs of different bursts share the processed/ directory.
+        let run = "\(reference.cfaURL.deletingLastPathComponent().lastPathComponent.prefix(8))-\(Int(Date().timeIntervalSince1970))"
+        var notes = "Stack of \(merged.framesMerged) frames (full resolution, mean effective N \(String(format: "%.1f", merged.meanEffectiveN)), \(hotPixelCount) hot pixels repaired)"
+        // The DNG gets the uncorrected mosaic: it carries the vignetting opcode for the raw developer.
+        var mergedDNG: URL?
+        if settings.writeMergedDNG || settings.renderEngine == .apple {
+            progress?(.message("Writing merged DNG", stage: .finishing))
+            let url = directory.appendingPathComponent("\(run)-merged.dng")
+            do {
+                _ = try MergedDNGWriter.write(merged: merged, reference: reference, to: url)
+                mergedDNG = url
+            } catch {
+                notes += "; merged DNG failed: \(error.localizedDescription)"
+            }
+        }
+        vignette?.apply(to: &merged)
+        superRes?.matchPedestal(to: merged)
+
+        var output = BayerPipelineOutput(reference: reference, framesMerged: merged.framesMerged,
+                                         meanEffectiveN: Double(merged.meanEffectiveN), notes: notes,
+                                         mergedDNG: mergedDNG)
+
+        progress?(.message("Rendering", stage: .finishing))
+        let orientation = RawRenderer.orientation(ofImageAt: reference.dngURL)
+
+        // Full-resolution path: own demosaic/render of the merged mosaic. Falls back to the
+        // half-resolution preview renderer when disabled or while the renderer isn't available.
+        if settings.renderEngine == .apple, let dng = mergedDNG {
+            // Apple's raw engine develops the merged DNG (its colour, vignetting, tone and NR).
+            let developed = try profiler.measure(.render) {
+                var options = AppleRawDevelop.Options()
+                options.exposure = AppleRawDevelop.autoExposureEV(dngURL: dng) + Float(settings.toneMapExposure)
+                return try AppleRawDevelop.develop(dngURL: dng, options: options, directory: directory, label: "\(run)-stack")
+            }
+            output.stack = FullResRenderOutput(previewURL: developed.previewURL, toneMappedURL: developed.heicURL,
+                                               linearURL: nil, width: developed.width, height: developed.height)
+            if settings.saveToPhotos {
+                let url = developed.heicURL
+                Task.detached { try? await PhotoLibrarySaver.save(url: url) }
+            }
+            output.notes += " (Apple raw engine)"
+            return output
+        }
+
+        if settings.fullResolution {
+            do {
+                output.stack = try await profiler.measureAsync(.render) {
+                    try await FullResRenderer.renderAsync(merged: merged, info: reference.info, settings: settings,
+                                                          orientation: orientation, directory: directory, label: "\(run)-stack",
+                                                          superRes: superRes)
+                }
+                if superRes != nil { output.notes += "; super-resolution on" }
+                output.notes += superNote
+                if settings.writeSingleFrameBaseline {
+                    progress?(.message("Rendering single-frame baseline", stage: .finishing))
+                    output.single = try await renderSingleFrameBaseline(
+                        reference: reference, referenceCFA: referenceCFA, stacker: makeStacker(),
+                        settings: settings, orientation: orientation, directory: directory, profiler: profiler,
+                        vignette: vignette, label: "\(run)-single")
+                }
+                return output
+            } catch let error as NSError where isRendererUnavailable(error) {
+                // Renderer not implemented yet: use the half-resolution path below.
+            }
+        }
+
+        guard let halfRes = merged.halfResPlanes() else { return nil }
+        output.halfRes = try profiler.measure(.render) {
+            try RawRenderer().render(merged: halfRes, info: reference.info, settings: settings,
+                                     orientation: orientation, directory: directory)
+        }
+        return output
+    }
+
+    /// True for the "not implemented" error thrown by the placeholder `FullResRenderer`.
+    static func isRendererUnavailable(_ error: NSError) -> Bool {
+        error.domain == "FullResRenderer" && error.code == -1
+    }
+
+    /// Merges just the reference frame (N = 1, same decode and merge code as the stack) and renders
+    /// it with label "single" so it can be compared against the stack in the same renderer.
+    /// A failure here must not lose the stack result, so non-cancellation errors yield nil.
+    private static func renderSingleFrameBaseline(reference: BayerBurstFrame,
+                                                  referenceCFA: Data,
+                                                  stacker: BayerStacker,
+                                                  settings: ProcessingSettings,
+                                                  orientation: Int32,
+                                                  directory: URL,
+                                                  profiler: ProcessingProfiler,
+                                                  vignette: VignetteRadial?,
+                                                  label: String) async throws -> FullResRenderOutput? {
+        do {
+            try await stacker.setReference(cfa: referenceCFA, info: reference.info)
+            var single = try await stacker.finalize()
+            vignette?.apply(to: &single)
+            return try await profiler.measureAsync(.render) {
+                try await FullResRenderer.renderAsync(merged: single, info: reference.info, settings: settings,
+                                                      orientation: orientation, directory: directory, label: label)
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return nil
+        }
+    }
+}

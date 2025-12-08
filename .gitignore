@@ -11,3 +11,13 @@ build/
 Blog/
 docs/
 oblique_runs.db
+
+# Bursts pulled from the phone and Mac tool builds (development only)
+devdata/
+tools/nbproc/.build/
+
+# Denoiser training runs (checkpoints, eval tensors); the shipped weights are Nova Bloom/Resources/denoiser.bin
+tools/denoiser/runs/
+__pycache__/
+*.pyc
+.DS_Store

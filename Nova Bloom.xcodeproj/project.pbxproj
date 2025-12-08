@@ -331,7 +331,9 @@
 				DEVELOPMENT_TEAM = D4YDM347FR;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = "NovaBloom-Info.plist";
 				INFOPLIST_KEY_NSCameraUsageDescription = "To capture images";
+				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "To save processed night photos to your library";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -360,7 +362,9 @@
 				DEVELOPMENT_TEAM = D4YDM347FR;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = "NovaBloom-Info.plist";
 				INFOPLIST_KEY_NSCameraUsageDescription = "To capture images";
+				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "To save processed night photos to your library";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;

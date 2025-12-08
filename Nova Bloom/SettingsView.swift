@@ -14,89 +14,65 @@ struct SettingsView: View {
     var body: some View {
         NavigationView {
             Form {
-                Section(header: Text("Burst")) {
+                Section(header: Text("Burst"),
+                        footer: Text("Default capture is a fixed-exposure Bayer RAW burst. With auto night exposure the shutter, ISO and frame count come from metering (still or tripod: up to the device's longest shutter and 8–24 s total; handheld: shutter capped by hand shake; Auto uses the gyro to tell) and Frames is the minimum cap, the night plan may use up to 30; otherwise every frame uses the Anchor shutter/ISO (or the Manual Exposure values if locked). Focus and white balance are locked for the burst.")) {
                     Stepper(value: $manager.burstCount, in: 1...100) {
-                        Text("Frames: \(manager.burstCount)")
+                        Text(nightPlanActive ? "Frames: \(manager.burstCount) (night plan up to \(max(manager.burstCount, NightExposurePlanner.nightMaxFrames)))" : "Frames: \(manager.burstCount)")
                     }
-                    Stepper(value: $manager.highlightFrameCount, in: 1...3) {
-                        Text("Highlight frames: \(manager.highlightFrameCount)")
+                    Picker("Stability", selection: $manager.stabilityMode) {
+                        ForEach(StabilityMode.allCases, id: \.self) { Text($0.label).tag($0) }
                     }
-                    Stepper(value: $manager.highlightExposureBias, in: -2...2, step: 0.5) {
-                        Text("Highlight EV bias: \(manager.highlightExposureBias, specifier: "%.1f")")
+                    .pickerStyle(.segmented)
+                    Toggle("Auto night exposure", isOn: $manager.autoNightPlan)
+                    if nightPlanActive {
+                        Toggle("Protect highlights", isOn: $manager.protectHighlights)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Night plan").font(.caption.weight(.semibold))
+                            Text(manager.autoPlanDescription ?? "Metering…")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
                     }
-                    VStack(alignment: .leading) {
-                        Text("Anchor share: \(Int(manager.anchorFrameRatio * 100))%")
-                        Slider(value: $manager.anchorFrameRatio, in: 0.7...0.95, step: 0.01)
+                    Toggle("Diagnostics burst", isOn: $manager.diagnosticsMode)
+                    if let summary = manager.lastManifestSummary {
+                        Text("Last burst: \(summary)")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
                     }
                 }
 
-                Section(header: Text("Underexposed Sweep")) {
-                    Stepper(value: $manager.baseExposureBias, in: -4...0, step: 0.25) {
-                        Text("Base EV bias: \(manager.baseExposureBias, specifier: "%.2f")")
-                    }
-                    Stepper(value: $manager.exposureStepPerFrame, in: -1...0.5, step: 0.1) {
-                        Text("EV step per frame: \(manager.exposureStepPerFrame, specifier: "%.1f")")
-                    }
+                Section {
                     Toggle("Add 50 ms pause between frames", isOn: Binding(
                         get: { manager.chunkDelay > 0 },
                         set: { manager.chunkDelay = $0 ? 0.05 : 0.0 }
                     ))
                 }
-                .disabled(manager.useCustomPlan)
 
-                Section(header: Text("Anchor Frames (fast shutter)")) {
-                    Stepper(value: $manager.anchorShutterSeconds, in: 1.0/60.0...60.0, step: 0.01) {
+                Section(header: Text("Exposure (all frames)")) {
+                    Stepper(value: $manager.anchorShutterSeconds, in: 1.0/120.0...2.0, step: 0.01) {
                         Text(String(format: "Stepper: %.2fs", manager.anchorShutterSeconds))
                     }
                     HStack {
                         Text("Shutter (s)")
                         Spacer()
                         TextField("Seconds",
-                                  text: doubleStringBinding(for: $manager.anchorShutterSeconds, minimum: 1.0/120.0, maximum: 60.0))
+                                  text: doubleStringBinding(for: $manager.anchorShutterSeconds, minimum: 1.0/1000.0, maximum: 60.0))
                             .keyboardType(.decimalPad)
                             .textInputAutocapitalization(.never)
                             .multilineTextAlignment(.trailing)
                             .frame(width: 90)
                     }
-                    Stepper(value: $manager.anchorISOValue, in: 400...1600, step: 100) {
+                    Stepper(value: $manager.anchorISOValue, in: 50...6400, step: 50) {
                         Text("ISO: \(Int(manager.anchorISOValue))")
                     }
                 }
                 .disabled(manager.useCustomPlan)
 
-                Section(header: Text("Long Exposure Frames")) {
-                    Stepper(value: $manager.longExposureShutterSeconds, in: 0.1...60.0, step: 0.1) {
-                        Text(String(format: "Stepper: %.2fs", manager.longExposureShutterSeconds))
-                    }
-                    HStack {
-                        Text("Shutter (s)")
-                        Spacer()
-                        TextField("Seconds",
-                                  text: doubleStringBinding(for: $manager.longExposureShutterSeconds, minimum: 0.1, maximum: 60.0))
-                            .keyboardType(.decimalPad)
-                            .textInputAutocapitalization(.never)
-                            .multilineTextAlignment(.trailing)
-                            .frame(width: 90)
-                    }
-                    Stepper(value: $manager.longExposureISOValue, in: 400...2000, step: 100) {
-                        Text("ISO: \(Int(manager.longExposureISOValue))")
-                    }
+                Section {
                     Text(String(format: "Device max supported shutter ≈ %.2fs", manager.maxSupportedExposureSeconds))
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
-                .disabled(manager.useCustomPlan)
-
-                Section(header: Text("High ISO Reserve")) {
-                    Stepper(value: $manager.highISOFrameCount, in: 0...4) {
-                        Text("High ISO frames: \(manager.highISOFrameCount)")
-                    }
-                    Stepper(value: $manager.highISOValue, in: 1600...6400, step: 200) {
-                        Text("High ISO value: \(Int(manager.highISOValue))")
-                    }
-                    .disabled(manager.highISOFrameCount == 0)
-                }
-                .disabled(manager.useCustomPlan)
 
                 Section(header: Text("Manual Exposure")) {
                     Toggle("Lock ISO", isOn: $manager.manualISOEnabled.animation())
@@ -112,8 +88,15 @@ struct SettingsView: View {
                     .disabled(!manager.manualShutterEnabled)
                 }
 
-                Section(header: Text("RAW")) {
+                Section(header: Text("RAW"),
+                        footer: manager.proRAWSupported
+                            ? Text("Experimental ProRAW burst: the same fixed-exposure sequence saved as Apple ProRAW DNGs. They are already demosaiced, so no Bayer merge runs; processing uses the single-frame path.")
+                            : nil) {
                     Toggle("Attempt RAW capture (if device supports)", isOn: $manager.tryRaw)
+                    if manager.proRAWSupported {
+                        Toggle("ProRAW burst (experimental)", isOn: $manager.captureProRAW)
+                            .disabled(!manager.tryRaw || manager.isBursting)
+                    }
                     Text("Available RAW types: \(manager.photoOutputAvailableRawTypesDescription)")
                         .font(.caption)
                         .foregroundColor(.secondary)
@@ -184,6 +167,13 @@ struct SettingsView: View {
                 }
 
                 Section(header: Text("Calibration")) {
+                    Button("Calibrate noise (cover the lens)") {
+                        manager.captureCalibration()
+                    }
+                    .disabled(manager.isBursting)
+                    if let text = manager.calibrationSummary {
+                        Text(text).font(.caption).foregroundColor(.secondary)
+                    }
                     Button("Capture Dark Frame") {
                         manager.captureDarkFrame()
                     }
@@ -215,6 +205,12 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("Capture Settings")
+            .onAppear { manager.refreshNightPlan() }
+            .onChange(of: manager.stabilityMode) { _, _ in manager.refreshNightPlan() }
+            .onChange(of: manager.maxISOSetting) { _, _ in manager.refreshNightPlan() }
+            .onChange(of: manager.protectHighlights) { _, _ in manager.refreshNightPlan() }
+            .onChange(of: manager.burstCount) { _, _ in manager.refreshNightPlan() }
+            .onChange(of: manager.autoNightPlan) { _, _ in manager.refreshNightPlan() }
             .toolbar {
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
@@ -228,6 +224,10 @@ struct SettingsView: View {
 }
 
 private extension SettingsView {
+    var nightPlanActive: Bool {
+        manager.autoNightPlan && !manager.useCustomPlan && !manager.manualISOEnabled && !manager.manualShutterEnabled
+    }
+
     func doubleStringBinding(for value: Binding<Double>, minimum: Double? = nil, maximum: Double? = nil) -> Binding<String> {
         Binding<String>(
             get: {
