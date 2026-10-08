@@ -129,6 +129,12 @@ enum FrameStore {
         return activeBursts.contains(burstID)
     }
 
+    /// True while any burst is being captured or saved.
+    static var isAnyBurstCapturing: Bool {
+        activeLock.lock(); defer { activeLock.unlock() }
+        return !activeBursts.isEmpty
+    }
+
     static func isCapturing(burstDirectory dir: URL) -> Bool {
         UUID(uuidString: dir.lastPathComponent).map(isCapturing(burstID:)) ?? false
     }

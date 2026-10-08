@@ -25,6 +25,9 @@ struct BayerFrameInfo {
     var pattern: String
     /// Levels in stored word units (already scaled if the words are 14-bit but the DNG says 12-bit).
     var blackLevel: Double
+    /// Per-burst pedestal read from the data (`BlackLevelEstimator`), indexed by 2x2 position (y * 2 + x),
+    /// in stored word units. Takes precedence over the calibration and the DNG level when decoding.
+    var blackOverride: [Double]? = nil
     var whiteLevel: Double
     var iso: Double
     var exposure: Double

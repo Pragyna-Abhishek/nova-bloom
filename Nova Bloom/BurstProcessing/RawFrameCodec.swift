@@ -105,7 +105,10 @@ enum RawFrameCodec {
     /// Splits `plane` (width x height UInt16 words) against `dng`: returns the `.lsb` file contents if
     /// `(dngPixel << shift) | residual == plane` holds for every pixel with `shift` in `supportedShifts`
     /// (shift derived from the buffer bit depth when known, else the smallest that fits), else nil.
-    static func makeResidual(plane: Data, width: Int, height: Int, bitDepth: Int?, dng: Data) -> Data? {
+    ///
+    /// This is the slow, general reference (full DNG decode into memory, scalar loops); capture uses
+    /// `makeResidual`, which gives the same bytes.
+    static func makeResidualReference(plane: Data, width: Int, height: Int, bitDepth: Int?, dng: Data) -> Data? {
         let count = width * height
         guard width > 0, height > 0, plane.count >= count * 2,
               let mosaic = try? DNGMosaicDecoder.decode(dng: dng),
@@ -144,6 +147,164 @@ enum RawFrameCodec {
                             i += perByte
                         }
                     }
+                }
+            }
+        }
+        return out
+    }
+
+    // MARK: - Fast path (capture)
+
+    /// How much of the DNG is decoded to prove `(dng << shift) | residual == plane` when a frame is saved.
+    enum Verification: Equatable {
+        /// Every tile (the full decode, ~20 ms on a 10-core Mac in an optimised build).
+        case full
+        /// `tiles` of the DNG's tiles, starting at `phase % (tileCount / tiles)` and spaced evenly, so
+        /// consecutive frames (phase = frame index) rotate through the whole image.
+        case sampled(tiles: Int, phase: Int)
+    }
+
+    /// Capture policy. An optimised build verifies every tile. A Debug build (-Onone, about 70x slower
+    /// on the entropy decoder: 3 s per frame on a 10-core Mac) samples 4 tiles per frame, rotating, so a
+    /// 48-frame burst still covers every tile 6 times; the save then keeps up with a 1 s cadence.
+    static func capturePolicy(frameIndex: Int) -> Verification {
+        #if DEBUG
+        return .sampled(tiles: 4, phase: frameIndex)
+        #else
+        return .full
+        #endif
+    }
+
+    /// The tile indices a verification covers.
+    static func tilesToVerify(_ verification: Verification, tileCount: Int) -> [Int] {
+        switch verification {
+        case .full:
+            return Array(0..<tileCount)
+        case .sampled(let tiles, let phase):
+            let k = max(1, min(tiles, tileCount))
+            let stride = max(1, tileCount / k)
+            let first = ((phase % stride) + stride) % stride
+            return (0..<k).map { (first + $0 * stride) % tileCount }
+        }
+    }
+
+    /// Same result as `makeResidualReference` for 14-bit buffers carrying 12-bit DNGs (shift 2, bit depth
+    /// known), but without materialising the decoded mosaic: the DNG's tiles are decoded one by one into
+    /// small buffers and compared with the plane (4 pixels per 64-bit word), then the residual is packed
+    /// from the plane alone (4 pixels per output byte). Other shifts, unknown bit depth or an undecodable
+    /// DNG go through the reference. Returns nil when the DNG does not prove the plane.
+    static func makeResidual(plane: Data, width: Int, height: Int, bitDepth: Int?, dng: Data,
+                             verification: Verification = .full) -> Data? {
+        let count = width * height
+        guard width > 0, height > 0, plane.count >= count * 2 else { return nil }
+        guard let bitDepth, let layout = try? DNGMosaicDecoder.layout(dng: dng),
+              layout.width == width, layout.height == height else {
+            return makeResidualReference(plane: plane, width: width, height: height, bitDepth: bitDepth, dng: dng)
+        }
+        let tiles = tilesToVerify(verification, tileCount: layout.tileCount)
+        var precision: Int?
+        var matches = false
+        plane.withUnsafeBytes { (pb: UnsafeRawBufferPointer) in
+            dng.withUnsafeBytes { (db: UnsafeRawBufferPointer) in
+                let result = verifyTiles(plane: pb.bindMemory(to: UInt16.self).baseAddress!, dng: db.bindMemory(to: UInt8.self),
+                                         layout: layout, tiles: tiles, bitDepth: bitDepth)
+                precision = result.precision
+                matches = result.matches
+            }
+        }
+        guard matches, let precision else { return nil }
+        let shift = bitDepth - precision
+        guard shift == 2 else {
+            return makeResidualReference(plane: plane, width: width, height: height, bitDepth: bitDepth, dng: dng)
+        }
+        return packResidual2(plane: plane, width: width, height: height)
+    }
+
+    /// Decodes `tiles` of the DNG and compares each against `plane >> (bitDepth - precision)`.
+    private static func verifyTiles(plane: UnsafePointer<UInt16>, dng: UnsafeBufferPointer<UInt8>,
+                                    layout: DNGTileLayout, tiles: [Int], bitDepth: Int) -> (matches: Bool, precision: Int?) {
+        let lock = NSLock()
+        var ok = true
+        var precision: Int?
+        func record(_ good: Bool, _ p: Int?) {
+            lock.lock()
+            if !good { ok = false }
+            if let p { precision = p }
+            lock.unlock()
+        }
+        DispatchQueue.concurrentPerform(iterations: tiles.count) { n in
+            let t = tiles[n]
+            let r = DNGMosaicDecoder.tileRect(layout, t)
+            let buffer = UnsafeMutablePointer<UInt16>.allocate(capacity: layout.tileW * layout.tileH)
+            defer { buffer.deallocate() }
+            guard let p = try? DNGMosaicDecoder.decodeTile(src: dng, layout: layout, tile: t, into: buffer, stride: layout.tileW),
+                  p <= bitDepth, bitDepth - p <= 4 else { record(false, nil); return }
+            let shift = bitDepth - p
+            for y in 0..<r.h {
+                if !rowMatches(plane: plane + (r.y0 + y) * layout.width + r.x0, tile: buffer + y * layout.tileW,
+                               count: r.w, shift: shift) {
+                    record(false, p)
+                    return
+                }
+            }
+            record(true, p)
+        }
+        return (ok, precision)
+    }
+
+    /// True when `(plane[i] >> shift) == tile[i]` for `count` samples, four per 64-bit word.
+    @inline(__always)
+    private static func rowMatches(plane: UnsafePointer<UInt16>, tile: UnsafePointer<UInt16>, count: Int, shift: Int) -> Bool {
+        let lane = UInt64((1 << (16 - shift)) - 1)
+        let mask = lane | (lane &<< 16) | (lane &<< 32) | (lane &<< 48)
+        let s = UInt64(shift)
+        let pr = UnsafeRawPointer(plane), tr = UnsafeRawPointer(tile)
+        let words = count / 4
+        var w = 0
+        while w < words {
+            let pw = pr.loadUnaligned(fromByteOffset: w &* 8, as: UInt64.self)
+            let tw = tr.loadUnaligned(fromByteOffset: w &* 8, as: UInt64.self)
+            if ((pw &>> s) & mask) != tw { return false }
+            w &+= 1
+        }
+        var i = words &* 4
+        while i < count {
+            if plane[i] &>> UInt16(shift) != tile[i] { return false }
+            i &+= 1
+        }
+        return true
+    }
+
+    /// `.lsb` contents for shift 2: the two low bits of every pixel, four pixels per byte, LSB first.
+    private static func packResidual2(plane: Data, width: Int, height: Int) -> Data {
+        let count = width * height
+        var out = Data(count: headerSize + (count * 2 + 7) / 8)
+        out.replaceSubrange(0..<4, with: magic)
+        for (k, v) in [width, height, 2].enumerated() {
+            let o = 4 + 4 * k
+            for b in 0..<4 { out[o + b] = UInt8((v >> (8 * b)) & 0xFF) }
+        }
+        let fullBytes = count / 4
+        plane.withUnsafeBytes { (pb: UnsafeRawBufferPointer) in
+            out.withUnsafeMutableBytes { (ob: UnsafeMutableRawBufferPointer) in
+                let src = pb.baseAddress!
+                let o = ob.bindMemory(to: UInt8.self).baseAddress! + headerSize
+                let chunks = 32
+                let per = (fullBytes + chunks - 1) / chunks
+                DispatchQueue.concurrentPerform(iterations: chunks) { c in
+                    let lo = c * per, hi = min(fullBytes, lo + per)
+                    var b = lo
+                    while b < hi {
+                        let x = src.loadUnaligned(fromByteOffset: b &* 8, as: UInt64.self) & 0x0003_0003_0003_0003
+                        o[b] = UInt8(truncatingIfNeeded: x | (x &>> 14) | (x &>> 28) | (x &>> 42))
+                        b &+= 1
+                    }
+                }
+                if count % 4 != 0 {   // tail pixels, scalar
+                    let p = src.bindMemory(to: UInt16.self, capacity: count)
+                    var byte: UInt8 = 0
+                    for k in 0..<(count % 4) { byte |= UInt8(p[fullBytes * 4 + k] & 3) << UInt8(2 * k) }
+                    o[fullBytes] = byte
                 }
             }
         }

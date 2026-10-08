@@ -73,6 +73,11 @@ enum DiskBudget {
     }
 }
 
+enum RawDeletionDecision: Equatable {
+    case delete
+    case keep(reason: String)
+}
+
 enum BurstStorage {
     /// Per-frame raw files: DNG, `.lsb` residual, legacy `.cfa`. Everything else in a burst folder
     /// (manifest, sidecars, motion.json, scene.json, JPEG frames) is kept when freeing raw data.
@@ -179,6 +184,18 @@ enum BurstStorage {
     static var deleteRawAfterProcessing: Bool {
         get { UserDefaults.standard.object(forKey: deleteRawAfterProcessingKey) as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: deleteRawAfterProcessingKey) }
+    }
+
+    /// Pure decision behind "Free space after processing": delete, or keep with the first reason why not.
+    static func rawDeletionDecision(settingEnabled: Bool, directoryKnown: Bool, stillCapturing: Bool,
+                                    renderedImageConfirmed: Bool, mergedDNGRequired: Bool,
+                                    mergedDNGConfirmed: Bool) -> RawDeletionDecision {
+        guard settingEnabled else { return .keep(reason: "setting is off") }
+        guard directoryKnown else { return .keep(reason: "burst folder unknown") }
+        guard !stillCapturing else { return .keep(reason: "burst still marked as capturing") }
+        guard renderedImageConfirmed else { return .keep(reason: "rendered image missing or empty") }
+        guard !mergedDNGRequired || mergedDNGConfirmed else { return .keep(reason: "merged DNG missing or empty") }
+        return .delete
     }
 
     /// Output files that must exist before raw frames may be deleted: the rendered image(s) and, when

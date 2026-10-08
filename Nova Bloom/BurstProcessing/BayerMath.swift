@@ -109,6 +109,9 @@ struct BayerDecodeParams {
                 black[c] = blacks[pos[c]]
             }
         }
+        if let over = info.blackOverride, over.count == 4, let pos = CFALayout.positionIndices(pattern: info.pattern) {
+            for c in 0..<4 { black[c] = over[pos[c]] }
+        }
         return BayerDecodeParams(black: black.map(Float.init),
                                  invRange: black.map { Float(1.0 / max(1, info.whiteLevel - $0)) },
                                  gain: Float(gain))

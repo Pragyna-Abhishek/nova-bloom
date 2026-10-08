@@ -178,6 +178,85 @@ final class RawFrameCodecTests: XCTestCase {
         XCTAssertNil(RawFrameCodec.makeResidual(plane: bytes(full), width: width, height: height, bitDepth: 14, dng: Data([1, 2, 3])))
     }
 
+    // MARK: - Fast capture path
+
+    private func shiftedPlane(_ dngPlane: [UInt16], seed: UInt64) -> [UInt16] {
+        var state = seed
+        return dngPlane.map {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return ($0 << 2) | UInt16((state >> 40) & 3)
+        }
+    }
+
+    func testFastResidualMatchesReferenceOnSyntheticData() throws {
+        for (width, height, tileW, tileH) in [(64, 32, 32, 16), (96, 48, 32, 16), (48, 24, 16, 8)] {
+            let dngPlane = randomPlane(width: width, height: height, bits: 12, seed: 21)
+            let full = bytes(shiftedPlane(dngPlane, seed: 7))
+            let dng = makeDNG(plane: dngPlane, width: width, height: height, tileW: tileW, tileH: tileH, precision: 12)
+            let reference = try XCTUnwrap(RawFrameCodec.makeResidualReference(plane: full, width: width, height: height, bitDepth: 14, dng: dng))
+            let fast = try XCTUnwrap(RawFrameCodec.makeResidual(plane: full, width: width, height: height, bitDepth: 14, dng: dng))
+            XCTAssertEqual(fast, reference, "\(width)x\(height)")
+            let sampled = try XCTUnwrap(RawFrameCodec.makeResidual(plane: full, width: width, height: height, bitDepth: 14, dng: dng,
+                                                                   verification: .sampled(tiles: 2, phase: 1)))
+            XCTAssertEqual(sampled, reference)
+            XCTAssertEqual(try RawFrameCodec.combine(dng: dng, residual: fast), full)
+        }
+    }
+
+    func testFastResidualHandlesWidthsNotMultipleOfFour() throws {
+        // 30 x 8 pixels in 10 x 4 tiles: rows end inside a 64-bit word.
+        let width = 30, height = 8
+        let dngPlane = randomPlane(width: width, height: height, bits: 12, seed: 22)
+        let full = bytes(shiftedPlane(dngPlane, seed: 8))
+        let dng = makeDNG(plane: dngPlane, width: width, height: height, tileW: 10, tileH: 4, precision: 12)
+        let reference = try XCTUnwrap(RawFrameCodec.makeResidualReference(plane: full, width: width, height: height, bitDepth: 14, dng: dng))
+        XCTAssertEqual(RawFrameCodec.makeResidual(plane: full, width: width, height: height, bitDepth: 14, dng: dng), reference)
+        XCTAssertEqual(try RawFrameCodec.combine(dng: dng, residual: reference), full)
+    }
+
+    func testFastResidualDetectsAnyTileMismatchWhenVerifyingFully() throws {
+        let width = 64, height = 32
+        let dngPlane = randomPlane(width: width, height: height, bits: 12, seed: 23)
+        let dng = makeDNG(plane: dngPlane, width: width, height: height, tileW: 32, tileH: 16, precision: 12)
+        let good = shiftedPlane(dngPlane, seed: 9)
+        // One corrupted pixel in each of the four tiles, one at a time.
+        for (x, y) in [(3, 2), (40, 2), (5, 20), (63, 31)] {
+            var bad = good
+            bad[y * width + x] ^= 0x10        // beyond the two dropped bits
+            XCTAssertNil(RawFrameCodec.makeResidual(plane: bytes(bad), width: width, height: height, bitDepth: 14, dng: dng),
+                         "pixel \(x),\(y)")
+        }
+        XCTAssertNotNil(RawFrameCodec.makeResidual(plane: bytes(good), width: width, height: height, bitDepth: 14, dng: dng))
+    }
+
+    func testSampledVerificationRotatesThroughEveryTile() {
+        var seen = Set<Int>()
+        for frame in 0..<8 {
+            let tiles = RawFrameCodec.tilesToVerify(.sampled(tiles: 4, phase: frame), tileCount: 32)
+            XCTAssertEqual(tiles.count, 4)
+            XCTAssertEqual(Set(tiles).count, 4)
+            seen.formUnion(tiles)
+        }
+        XCTAssertEqual(seen, Set(0..<32))
+        XCTAssertEqual(RawFrameCodec.tilesToVerify(.full, tileCount: 5), [0, 1, 2, 3, 4])
+        XCTAssertEqual(RawFrameCodec.tilesToVerify(.sampled(tiles: 9, phase: 3), tileCount: 4).count, 4)
+    }
+
+    func testSampledVerificationOnlySeesSampledTiles() throws {
+        // Documents the trade-off of the Debug policy: a corrupted pixel in an unsampled tile is not seen
+        // by this frame's check (the rotation covers it on a later frame), one in a sampled tile is.
+        let width = 64, height = 32
+        let dngPlane = randomPlane(width: width, height: height, bits: 12, seed: 24)
+        let dng = makeDNG(plane: dngPlane, width: width, height: height, tileW: 32, tileH: 16, precision: 12)
+        var bad = shiftedPlane(dngPlane, seed: 10)
+        bad[2 * width + 3] ^= 0x10                // tile 0
+        let verification = RawFrameCodec.Verification.sampled(tiles: 1, phase: 1)   // 4 tiles / 1: stride 4, first = 1
+        XCTAssertEqual(RawFrameCodec.tilesToVerify(verification, tileCount: 4), [1])
+        XCTAssertNotNil(RawFrameCodec.makeResidual(plane: bytes(bad), width: width, height: height, bitDepth: 14, dng: dng, verification: verification))
+        XCTAssertNil(RawFrameCodec.makeResidual(plane: bytes(bad), width: width, height: height, bitDepth: 14, dng: dng,
+                                                verification: .sampled(tiles: 1, phase: 0)))
+    }
+
     // MARK: - Loading old and new layouts
 
     func testLoadsLegacyCFAAndResidualFrames() throws {

@@ -54,6 +54,10 @@ struct CaptureFrameRecord: Codable {
     var dng: [String: JSONValue]?
     var exif: [String: JSONValue]?
     var errorDescription: String?
+    /// Seconds the frame's save took (DNG + residual + sidecar + Core Data) and how the .lsb was proven:
+    /// "full", "sampled4" (Debug build) or "cfa-fallback". Optional: added later.
+    var saveSeconds: Double?
+    var rawCheck: String?
 }
 
 /// Lifecycle of a burst folder, written to `manifest.json` (`BurstManifest.status`).
@@ -161,8 +165,33 @@ struct BurstManifest: Codable {
     var freeBytesAtStart: Int64?
     /// Frames whose files could not be fully written (disk full, I/O error).
     var saveFailures: Int?
+    /// Seconds the capture paused to let a `serious` thermal state cool down (ThermalPolicy), and the
+    /// thermal state read when the burst was ended for heat. Optional: added later.
+    var thermalPausedSeconds: Double?
+    var endThermalState: String?
+    /// Every format of every back camera (diagnostics bursts only). Optional: added later.
+    var formatSurvey: [FormatSurveyEntry]?
 
     var burstStatus: BurstStatus? { status.flatMap(BurstStatus.init(rawValue:)) }
+}
+
+/// One `AVCaptureDevice.Format` of a back camera: what exposure the hardware allows. Recorded in the
+/// manifest of diagnostics bursts (`BurstManifest.formatSurvey`) to settle whether any format allows
+/// frames longer than the active format's `maxExposure`.
+struct FormatSurveyEntry: Codable, Equatable {
+    var camera: String
+    var width: Int
+    var height: Int
+    var minExposure: Double
+    var maxExposure: Double
+    var minISO: Double
+    var maxISO: Double
+    var maxPhotoDimensions: [String]
+    var fieldOfView: Double
+    var binned: Bool
+    var active: Bool
+    /// Highest `maxExposure` over a list of entries (nil for an empty list).
+    static func longestExposure(_ entries: [FormatSurveyEntry]) -> Double? { entries.map(\.maxExposure).max() }
 }
 
 struct ActiveFormatInfo: Codable {
@@ -266,11 +295,16 @@ enum CaptureDiagnostics {
         let format = CVPixelBufferGetPixelFormatType(buffer)
         let layout = bayerLayout(for: format)
         let rowBytes = width * 2
-        var data = Data(count: rowBytes * height)
-        data.withUnsafeMutableBytes { dst in
-            guard let dstBase = dst.baseAddress else { return }
-            for row in 0..<height {
-                memcpy(dstBase + row * rowBytes, base + row * stride, rowBytes)
+        var data: Data
+        if stride == rowBytes {
+            data = Data(bytes: base, count: rowBytes * height)   // one copy, no zero-fill pass
+        } else {
+            data = Data(count: rowBytes * height)
+            data.withUnsafeMutableBytes { dst in
+                guard let dstBase = dst.baseAddress else { return }
+                for row in 0..<height {
+                    memcpy(dstBase + row * rowBytes, base + row * stride, rowBytes)
+                }
             }
         }
         var lo = Int.max, hi = 0, total = 0.0, n = 0.0

@@ -62,4 +62,28 @@ struct DeviceCapabilities {
                                 proRAWFormats: rawTypes.filter { AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) },
                                 maxPhotoDimensions: format.supportedMaxPhotoDimensions.map { "\($0.width)x\($0.height)" })
     }
+
+    /// Exposure limits of every format of every back camera (wide, ultra wide, telephoto), without
+    /// switching the active format. Whether a format delivers Bayer RAW can only be read from the photo
+    /// output while that format is active, so only the active format's RAW types are in `ActiveFormatInfo`.
+    static func formatSurvey() -> [FormatSurveyEntry] {
+        let types: [AVCaptureDevice.DeviceType] = [.builtInWideAngleCamera, .builtInUltraWideCamera, .builtInTelephotoCamera]
+        let session = AVCaptureDevice.DiscoverySession(deviceTypes: types, mediaType: .video, position: .back)
+        var entries: [FormatSurveyEntry] = []
+        for device in session.devices {
+            for format in device.formats {
+                let dims = format.formatDescription.dimensions
+                entries.append(FormatSurveyEntry(camera: device.localizedName,
+                                                 width: Int(dims.width), height: Int(dims.height),
+                                                 minExposure: format.minExposureDuration.seconds,
+                                                 maxExposure: format.maxExposureDuration.seconds,
+                                                 minISO: Double(format.minISO), maxISO: Double(format.maxISO),
+                                                 maxPhotoDimensions: format.supportedMaxPhotoDimensions.map { "\($0.width)x\($0.height)" },
+                                                 fieldOfView: Double(format.videoFieldOfView),
+                                                 binned: format.isVideoBinned,
+                                                 active: format == device.activeFormat))
+            }
+        }
+        return entries
+    }
 }

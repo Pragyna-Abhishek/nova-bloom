@@ -89,6 +89,7 @@ enum FullResRenderer {
         }
         var params = RenderParams(settings: settings)
         params.lowLight = settings.lowLightDenoise ? plan.lowLight : 0
+        params.lowLightGrade = plan.lowLightGrade
         if let f = ProcessInfo.processInfo.environment["NOVA_FORCE_LOWLIGHT"], let v = Float(f) { params.lowLight = v }   // debug
         // The low-light stage already shrinks chroma hard; the coarse chroma stage covers the gap above it.
         // Scaled by the user's chroma-denoise setting (full at the default 0.8).
@@ -114,7 +115,7 @@ enum RenderPipelineCPU {
                        superRes: SRPlanes? = nil) -> RenderedImages {
         var demosaiced = DemosaicCPU.run(samples: samples, variance: variance, plan: plan)
         if let superRes { SuperResolution.blend(&demosaiced, with: superRes, plan: plan) }
-        if params.lowLight > 0.001 { demosaiced = LowLightCPU.run(demosaiced, strength: params.lowLight, exposureCompensation: params.exposureEV) }
+        if params.lowLight > 0.001 { demosaiced = LowLightCPU.run(demosaiced, strength: params.lowLight, grade: params.lowLightGrade, exposureCompensation: params.exposureEV) }
         if params.chromaNoise > 0.001 { demosaiced = ChromaNoiseCPU.run(demosaiced, strength: params.chromaNoise) }
         let denoised = DenoiseCPU.denoise(demosaiced, params: params)
         let low = TonePlanner.lowLuma(denoised, matrix: plan.camToP3)

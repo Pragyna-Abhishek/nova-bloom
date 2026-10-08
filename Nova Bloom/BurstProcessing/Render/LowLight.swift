@@ -37,6 +37,17 @@ enum LowLight {
         Float(1 - smoothstep(snrLow, snrHigh, snr))
     }
 
+    /// Exposed luma noise (sigma per 2x2 cell after the exposure gain, linear) between which the denoise-only share
+    /// rises 0 -> 1, and the merged SNR range over which it fades out again. Bright scenes sit at 0.005-0.02.
+    static let noiseSigmaLo = 0.02, noiseSigmaHi = 0.04
+    static let noiseSnrLo = 1.5, noiseSnrHi = 3.0
+
+    /// Strength of the denoise-only variant of the stage (no pedestal removal, no exposure boost): 0 for scenes whose
+    /// exposed noise is small or whose SNR is high, up to 1 for a noisy exposed image.
+    static func noiseStrength(exposedSigma: Double, snr: Double) -> Float {
+        Float(smoothstep(noiseSigmaLo, noiseSigmaHi, exposedSigma) * (1 - smoothstep(noiseSnrLo, noiseSnrHi, snr)))
+    }
+
     /// SNR of the merged image on 2x2 quad cells; `matrix` = WB'd camera -> P3 (row-major).
     /// Two measures, the larger wins: median(luma) / sigma (a bright but flat scene is fine), and the
     /// scene's luma spread (inter-quartile range, noise power removed) / sigma (a dark scene with
@@ -368,11 +379,11 @@ enum LowLightCPU {
     }
 
     /// Whole stage on the CPU.
-    static func run(_ img: RGBAImage, strength: Float, exposureCompensation: Float = 0) -> RGBAImage {
+    static func run(_ img: RGBAImage, strength: Float, grade: Float = 1, exposureCompensation: Float = 0) -> RGBAImage {
         guard strength > 0.001 else { return img }
         let (raw, lw, lh) = blockDown(img)
         let a = analyse(low: raw, lw: lw, lh: lh, strength: strength, blockPixels: LowLight.block * LowLight.block, exposureCompensation: exposureCompensation)
         return apply(img, raw: raw, denoised: a.denoised, lw: lw, lh: lh,
-                     params: ApplyParams(strength: strength, pedestal: a.pedestal, gain: a.gain, chromaFit: a.chromaFit, meanY: a.meanY))
+                     params: ApplyParams(strength: strength, pedestal: a.pedestal * grade, gain: 1 + grade * (a.gain - 1), chromaFit: a.chromaFit, meanY: a.meanY))
     }
 }

@@ -34,10 +34,25 @@ struct DNGMosaic {
     var pixels: Data
 }
 
+/// Tile (or strip) geometry of a DNG's raw IFD.
+struct DNGTileLayout {
+    var width: Int
+    var height: Int
+    var tileW: Int
+    var tileH: Int
+    var across: Int
+    var down: Int
+    var offsets: [Int]
+    var counts: [Int]
+    var compression: Int
+    var bitsPerSample: Int
+    var littleEndian: Bool
+    var tileCount: Int { offsets.count }
+}
+
 enum DNGMosaicDecoder {
-    /// Decodes the raw IFD of `dng`. Throws for anything that is not a single-plane
-    /// lossless-JPEG or uncompressed 16-bit mosaic.
-    static func decode(dng: Data) throws -> DNGMosaic {
+    /// Parses the raw IFD's size and tile table (no pixel data is touched).
+    static func layout(dng: Data) throws -> DNGTileLayout {
         let file = try TIFFReader.read(data: dng)
         guard let ifd = file.rawIFD else { throw DNGMosaicError.unsupported("no raw IFD") }
         func value(_ tag: UInt16) -> Int? { ifd[tag]?.doubles.first.map { Int($0) } }
@@ -48,7 +63,6 @@ enum DNGMosaicDecoder {
         let compression = value(TIFFTag.compression) ?? 1
         guard (value(TIFFTag.samplesPerPixel) ?? 1) == 1 else { throw DNGMosaicError.unsupported("samples per pixel") }
 
-        // Tile (or strip) layout.
         var tileW = width, tileH = height
         var offsets: [Int], counts: [Int]
         if let tw = value(322), let th = value(323) {
@@ -62,45 +76,64 @@ enum DNGMosaicDecoder {
         let across = (width + tileW - 1) / tileW, down = (height + tileH - 1) / tileH
         guard offsets.count == across * down, counts.count == offsets.count else { throw DNGMosaicError.corrupt("tile table") }
         for (o, c) in zip(offsets, counts) where o < 0 || c < 0 || o + c > dng.count { throw DNGMosaicError.corrupt("tile range") }
-        let bits = value(TIFFTag.bitsPerSample) ?? 16
+        return DNGTileLayout(width: width, height: height, tileW: tileW, tileH: tileH, across: across, down: down,
+                             offsets: offsets, counts: counts, compression: compression,
+                             bitsPerSample: value(TIFFTag.bitsPerSample) ?? 16, littleEndian: file.byteOrder == .little)
+    }
 
+    /// Position and visible size of tile `t` inside the image.
+    static func tileRect(_ layout: DNGTileLayout, _ t: Int) -> (x0: Int, y0: Int, w: Int, h: Int) {
+        let x0 = (t % layout.across) * layout.tileW, y0 = (t / layout.across) * layout.tileH
+        return (x0, y0, min(layout.tileW, layout.width - x0), min(layout.tileH, layout.height - y0))
+    }
+
+    /// Decodes tile `t` into `out` (row stride `stride` words, visible part only). Returns the sample precision.
+    static func decodeTile(src: UnsafeBufferPointer<UInt8>, layout: DNGTileLayout, tile t: Int,
+                           into out: UnsafeMutablePointer<UInt16>, stride: Int) throws -> Int {
+        let r = tileRect(layout, t)
+        let tileData = UnsafeBufferPointer(rebasing: src[layout.offsets[t]..<(layout.offsets[t] + layout.counts[t])])
+        switch layout.compression {
+        case 7:
+            return try LosslessJPEG.decode(tileData, tileWidth: layout.tileW, tileHeight: layout.tileH,
+                                           into: out, stride: stride, visibleWidth: r.w, visibleHeight: r.h)
+        case 1:
+            guard layout.bitsPerSample == 16, layout.counts[t] >= layout.tileW * layout.tileH * 2 else {
+                throw DNGMosaicError.unsupported("uncompressed \(layout.bitsPerSample)-bit")
+            }
+            for y in 0..<r.h {
+                let row = tileData.baseAddress! + y * layout.tileW * 2
+                for x in 0..<r.w {
+                    let v = UInt16(row[2 * x]) | (UInt16(row[2 * x + 1]) << 8)
+                    out[y * stride + x] = layout.littleEndian ? v : v.byteSwapped
+                }
+            }
+            return 16
+        default:
+            throw DNGMosaicError.unsupported("compression \(layout.compression)")
+        }
+    }
+
+    /// Decodes the raw IFD of `dng`. Throws for anything that is not a single-plane
+    /// lossless-JPEG or uncompressed 16-bit mosaic.
+    static func decode(dng: Data) throws -> DNGMosaic {
+        let layout = try layout(dng: dng)
+        let width = layout.width, height = layout.height
         var pixels = Data(count: width * height * 2)
         let failure = FailureBox()
-        var precision = bits
+        var precision = layout.bitsPerSample
         let precisionBox = FailureBox()   // reused as a lock-protected first-error / precision holder
 
         dng.withUnsafeBytes { (src: UnsafeRawBufferPointer) in
             pixels.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) in
                 let out = dst.bindMemory(to: UInt16.self).baseAddress!
                 let input = src.bindMemory(to: UInt8.self)
-                let tileCount = offsets.count
-                DispatchQueue.concurrentPerform(iterations: tileCount) { t in
+                DispatchQueue.concurrentPerform(iterations: layout.tileCount) { t in
                     if failure.hasError { return }
-                    let tx = t % across, ty = t / across
-                    let x0 = tx * tileW, y0 = ty * tileH
-                    let w = min(tileW, width - x0), h = min(tileH, height - y0)
-                    let tile = UnsafeBufferPointer(rebasing: input[offsets[t]..<(offsets[t] + counts[t])])
+                    let r = tileRect(layout, t)
                     do {
-                        switch compression {
-                        case 7:
-                            let p = try LosslessJPEG.decode(tile, tileWidth: tileW, tileHeight: tileH,
-                                                            into: out + y0 * width + x0, stride: width,
-                                                            visibleWidth: w, visibleHeight: h)
-                            precisionBox.setPrecision(p)
-                        case 1:
-                            guard bits == 16, counts[t] >= tileW * tileH * 2 else { throw DNGMosaicError.unsupported("uncompressed \(bits)-bit") }
-                            let le = file.byteOrder == .little
-                            for y in 0..<h {
-                                let row = tile.baseAddress! + y * tileW * 2
-                                for x in 0..<w {
-                                    let v = UInt16(row[2 * x]) | (UInt16(row[2 * x + 1]) << 8)
-                                    out[(y0 + y) * width + x0 + x] = le ? v : v.byteSwapped
-                                }
-                            }
-                            precisionBox.setPrecision(16)
-                        default:
-                            throw DNGMosaicError.unsupported("compression \(compression)")
-                        }
+                        let p = try decodeTile(src: input, layout: layout, tile: t,
+                                               into: out + r.y0 * width + r.x0, stride: width)
+                        precisionBox.setPrecision(p)
                     } catch {
                         failure.set(error)
                     }

@@ -32,6 +32,13 @@ extension BurstProcessor {
 
         progress?(.message("Saving output", stage: .saving))
         if let stack = output.stack {
+            // Decided before the rows are written so a kept raw burst says why in the output notes.
+            let rawDecision = rawDeletionDecision(samples: samples, stack: stack, mergedDNG: output.mergedDNG, settings: settings)
+            var stackNotes = output.notes
+            if case .keep(let reason) = rawDecision, BurstStorage.deleteRawAfterProcessing {
+                stackNotes += "; raw frames kept: \(reason)"
+                NSLog("BurstProcessor: raw frames kept after processing: %@", reason)
+            }
             try context.performAndWait {
                 if let single = output.single {
                     let row = try ProcessedOutput.insert(in: context, previewURL: single.previewURL,
@@ -45,12 +52,16 @@ extension BurstProcessor {
                                                      linearURL: stack.linearURL,
                                                      toneMappedURL: stack.toneMappedURL,
                                                      settings: settings, burst: burst)
-                row.notes = output.notes
+                row.notes = stackNotes
                 try context.save()
             }
             // The camera-like last step: the stacked photo goes to the Photos library (Settings > Save to Photos).
             await PhotosExport.saveIfEnabled(url: stack.toneMappedURL)
-            freeRawFrames(samples: samples, stack: stack, mergedDNG: output.mergedDNG, settings: settings)
+            if rawDecision == .delete, let dir = samples.first?.url.deletingLastPathComponent() {
+                // Every raw file of the burst goes, including frames that were not merged and orphans: the
+                // burst cannot be reprocessed afterwards anyway (raw_removed.json), so leftovers only waste space.
+                BurstStorage.deleteRawFrames(in: dir)
+            }
             progress?(.message("Completed", stage: .completed))
             let shown = stack.previewURL ?? stack.toneMappedURL
             let ci = shown.flatMap { CIImage(contentsOf: $0, options: [.applyOrientationProperty: true]) } ?? CIImage.empty()
@@ -73,15 +84,16 @@ extension BurstProcessor {
     /// "Free space after processing": once the rendered image (and the merged DNG, when requested) are
     /// on disk and recorded, deletes ALL of the burst's per-frame raw files (.dng/.lsb/.cfa). Kept: merged DNG,
     /// HEIC/TIFF/JPEG outputs, manifest.json, frame_NNN.json, motion.json, scene.json.
-    private func freeRawFrames(samples: [FrameSample], stack: FullResRenderOutput, mergedDNG: URL?,
-                               settings: ProcessingSettings) {
-        guard BurstStorage.deleteRawAfterProcessing, let dir = samples.first?.url.deletingLastPathComponent(),
-              !FrameStore.isCapturing(burstDirectory: dir) else { return }
-        guard BurstStorage.outputsConfirmed([stack.previewURL, stack.toneMappedURL]),
-              !settings.writeMergedDNG || BurstStorage.outputsConfirmed([mergedDNG]) else { return }
-        // Every raw file of the burst goes, including frames that were not merged and orphans: the
-        // burst cannot be reprocessed afterwards anyway (raw_removed.json), so leftovers only waste space.
-        BurstStorage.deleteRawFrames(in: dir)
+    private func rawDeletionDecision(samples: [FrameSample], stack: FullResRenderOutput, mergedDNG: URL?,
+                                     settings: ProcessingSettings) -> RawDeletionDecision {
+        let dir = samples.first?.url.deletingLastPathComponent()
+        return BurstStorage.rawDeletionDecision(
+            settingEnabled: BurstStorage.deleteRawAfterProcessing,
+            directoryKnown: dir != nil,
+            stillCapturing: dir.map { FrameStore.isCapturing(burstDirectory: $0) } ?? false,
+            renderedImageConfirmed: BurstStorage.outputsConfirmed([stack.previewURL, stack.toneMappedURL]),
+            mergedDNGRequired: settings.writeMergedDNG,
+            mergedDNGConfirmed: BurstStorage.outputsConfirmed([mergedDNG]))
     }
 
     static func processedDirectory() throws -> URL {

@@ -204,6 +204,14 @@ final class ProcessingQueue: ObservableObject {
         await beginBackgroundSession()
 
         while !pausedUntilActive, let index = jobs.firstIndex(where: { $0.state == .pending }) {
+            // Processing heats the phone and competes with the camera for CPU/GPU: a queued job does not
+            // start while a burst is being captured or saved (a running one is not interrupted).
+            // Bounded, so a burst that never reports its end cannot block processing forever.
+            let waitDeadline = Date().addingTimeInterval(15 * 60)
+            while FrameStore.isAnyBurstCapturing, !pausedUntilActive, Date() < waitDeadline {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+            guard !pausedUntilActive, jobs.indices.contains(index), jobs[index].state == .pending else { continue }
             await runJob(at: index)
         }
 

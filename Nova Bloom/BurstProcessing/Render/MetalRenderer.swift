@@ -93,7 +93,7 @@ final class MetalRenderer {
             rawTex.getBytes($0.baseAddress!, bytesPerRow: lw * 16, from: MTLRegionMake2D(0, 0, lw, lh), mipmapLevel: 0)
         }
         let a = LowLightCPU.analyse(low: raw, lw: lw, lh: lh, strength: rp.lowLight, exposureCompensation: rp.exposureEV)
-        lp.mix = SIMD4(rp.lowLight, a.pedestal, a.gain, LowLightCPU.ApplyParams(strength: 0, pedestal: 0, gain: 1).chromaScale)
+        lp.mix = SIMD4(rp.lowLight, a.pedestal * rp.lowLightGrade, 1 + rp.lowLightGrade * (a.gain - 1), LowLightCPU.ApplyParams(strength: 0, pedestal: 0, gain: 1).chromaScale)
         lp.chromaOff = a.chromaFit
         let sc = LowLightCPU.ApplyParams(strength: 0, pedestal: 0, gain: 1).shadowChroma
         lp.misc = SIMD4(a.meanY, sc.x, sc.y, LowLightCPU.blockSigmaRatio)

@@ -18,7 +18,7 @@ typealias BayerAlignmentProvider = (Int, BayerFrameInfo) async -> AlignmentField
 /// and a usable sidecar.
 struct BayerBurstFrame {
     let index: Int
-    let info: BayerFrameInfo
+    var info: BayerFrameInfo
     /// The raw-plane file named by the sidecar (`.cfa` or `.lsb`).
     let cfaURL: URL
     let dngURL: URL
@@ -92,6 +92,42 @@ enum BayerPipeline {
         }
         guard CFALayout.offsets(pattern: first.info.pattern) != nil else { return nil }
 
+        var calibration = calibration
+        // Black pedestal from the data (see BlackLevelEstimator): lowers the calibration / DNG level when the
+        // burst's own block means prove it too high. Without a calibration it also stands in as the entry.
+        do {
+            let info = frames[0].info
+            var prior = [Double](repeating: info.blackLevel, count: 4)
+            if let blacks = calibration?.blackOffset(iso: info.iso, shutter: info.exposure), blacks.count == 4,
+               blacks.allSatisfy({ abs($0 - info.blackLevel) <= 0.03 * (info.whiteLevel - info.blackLevel) }) {
+                prior = blacks
+            }
+            let black = profiler.measure(.load) {
+                BlackLevelEstimator.estimate(frames: frames, prior: prior)
+            }
+            if let black {
+                if settings.dataBlackLevel {
+                    for i in frames.indices { frames[i].info.blackOverride = black }
+                }
+                if calibration?.entries.isEmpty ?? true {
+                    let entry = NoiseCalibrationEntry(iso: info.iso, shutter: info.exposure, blackMean: black,
+                                                      readNoiseVariance: [0, 0, 0, 0], noiseProfile: nil)
+                    if var cal = calibration {
+                        cal.entries = [entry]
+                        calibration = cal
+                    } else {
+                        calibration = NoiseCalibration(deviceIdentifier: "burst", width: info.bufferWidth,
+                                                       height: info.bufferHeight, cfaPattern: info.pattern,
+                                                       entries: [entry], hotPixels: [])
+                    }
+                }
+                if ProcessInfo.processInfo.environment["NOVA_DEBUG"] != nil {
+                    print("black: nominal \(info.blackLevel), prior \(prior.map { String(format: "%.2f", $0) }), data \(black.map { String(format: "%.2f", $0) })")
+                }
+            }
+        }
+
+
         // Phase 4: with alignment on, the reference is the sharpest of the first 3 frames
         // and every other frame is registered to it per tile (gyro only seeds the search).
         let aligning = settings.alignFrames && alignmentProvider == nil && frames.count > 1
@@ -117,7 +153,6 @@ enum BayerPipeline {
         let refScale = max(1e-9, reference.info.exposure * reference.info.iso)
 
         // Per-burst hot pixels, folded into the calibration's hot-pixel list that both stackers repair.
-        var calibration = calibration
         var hotPixelCount = 0
         if settings.removeHotPixels {
             progress?(.message("Finding hot pixels", stage: .loading))
@@ -133,21 +168,6 @@ enum BayerPipeline {
                                                    height: info.bufferHeight, cfaPattern: info.pattern,
                                                    entries: [], hotPixels: hot)
                 }
-            }
-        }
-
-        // No lens-covered calibration for this ISO: read the pedestal per CFA position from the burst.
-        if calibration?.entries.isEmpty ?? true, let black = BlackLevelEstimator.estimate(frames: frames) {
-            let info = reference.info
-            let entry = NoiseCalibrationEntry(iso: info.iso, shutter: info.exposure, blackMean: black,
-                                              readNoiseVariance: [0, 0, 0, 0], noiseProfile: nil)
-            if var cal = calibration {
-                cal.entries = [entry]
-                calibration = cal
-            } else {
-                calibration = NoiseCalibration(deviceIdentifier: "burst", width: info.bufferWidth,
-                                               height: info.bufferHeight, cfaPattern: info.pattern,
-                                               entries: [entry], hotPixels: [])
             }
         }
 

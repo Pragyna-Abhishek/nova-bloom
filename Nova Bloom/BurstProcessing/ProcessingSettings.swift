@@ -59,6 +59,8 @@ struct ProcessingSettings: Codable, Equatable {
     var saveToPhotos: Bool = false
     /// Detects pixels that stay far above all same-colour neighbours across the burst and repairs them.
     var removeHotPixels: Bool = true
+    /// Reads the black pedestal from the burst itself and lowers the calibration / DNG level when the data proves it too high.
+    var dataBlackLevel: Bool = true
     /// Writes the merged mosaic as a DNG next to the rendered output (editable in Photos/Lightroom).
     var writeMergedDNG: Bool = true
     /// Which renderer develops the merged mosaic.
@@ -120,6 +122,7 @@ struct ProcessingSettings: Codable, Equatable {
         case shadowLift
         case saveToPhotos
         case removeHotPixels
+        case dataBlackLevel
         case writeMergedDNG
         case renderEngine
         case superResolution
@@ -157,6 +160,7 @@ struct ProcessingSettings: Codable, Equatable {
         shadowLift = try container.decodeIfPresent(Double.self, forKey: .shadowLift) ?? 0.15
         saveToPhotos = try container.decodeIfPresent(Bool.self, forKey: .saveToPhotos) ?? false
         removeHotPixels = try container.decodeIfPresent(Bool.self, forKey: .removeHotPixels) ?? true
+        dataBlackLevel = try container.decodeIfPresent(Bool.self, forKey: .dataBlackLevel) ?? true
         writeMergedDNG = try container.decodeIfPresent(Bool.self, forKey: .writeMergedDNG) ?? true
         renderEngine = try container.decodeIfPresent(RenderEngine.self, forKey: .renderEngine) ?? .nova
         superResolution = try container.decodeIfPresent(Bool.self, forKey: .superResolution) ?? false
@@ -192,6 +196,7 @@ struct ProcessingSettings: Codable, Equatable {
         try container.encode(shadowLift, forKey: .shadowLift)
         try container.encode(saveToPhotos, forKey: .saveToPhotos)
         try container.encode(removeHotPixels, forKey: .removeHotPixels)
+        try container.encode(dataBlackLevel, forKey: .dataBlackLevel)
         try container.encode(writeMergedDNG, forKey: .writeMergedDNG)
         try container.encode(renderEngine, forKey: .renderEngine)
         try container.encode(superResolution, forKey: .superResolution)

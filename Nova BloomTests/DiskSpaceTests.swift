@@ -132,4 +132,30 @@ final class DiskSpaceTests: XCTestCase {
         BurstStorage.deleteRawAfterProcessing = false
         XCTAssertFalse(BurstStorage.deleteRawAfterProcessing)
     }
+
+    func testRawDeletionDecisionNamesTheFirstBlockingReason() {
+        func decide(setting: Bool = true, dir: Bool = true, capturing: Bool = false, image: Bool = true,
+                    dngRequired: Bool = true, dng: Bool = true) -> RawDeletionDecision {
+            BurstStorage.rawDeletionDecision(settingEnabled: setting, directoryKnown: dir, stillCapturing: capturing,
+                                             renderedImageConfirmed: image, mergedDNGRequired: dngRequired, mergedDNGConfirmed: dng)
+        }
+        XCTAssertEqual(decide(), .delete)
+        XCTAssertEqual(decide(dngRequired: false, dng: false), .delete)
+        XCTAssertEqual(decide(setting: false), .keep(reason: "setting is off"))
+        XCTAssertEqual(decide(dir: false), .keep(reason: "burst folder unknown"))
+        XCTAssertEqual(decide(capturing: true), .keep(reason: "burst still marked as capturing"))
+        XCTAssertEqual(decide(image: false), .keep(reason: "rendered image missing or empty"))
+        XCTAssertEqual(decide(dng: false), .keep(reason: "merged DNG missing or empty"))
+        XCTAssertEqual(decide(setting: false, capturing: true, image: false, dng: false), .keep(reason: "setting is off"))
+    }
+
+    func testBurstStaysMarkedCapturingUntilEndedAndAnyBurstFlagFollows() {
+        let id = UUID()
+        XCTAssertFalse(FrameStore.isCapturing(burstDirectory: FrameStore.burstDirectory(id: id)))
+        FrameStore.beginCapturing(burstID: id)
+        XCTAssertTrue(FrameStore.isAnyBurstCapturing)
+        XCTAssertTrue(FrameStore.isCapturing(burstDirectory: FrameStore.burstDirectory(id: id)))
+        FrameStore.endCapturing(burstID: id)
+        XCTAssertFalse(FrameStore.isCapturing(burstDirectory: FrameStore.burstDirectory(id: id)))
+    }
 }

@@ -79,6 +79,9 @@ struct RenderPlan {
     /// low-light strength 0...1 derived from it (`LowLight.strength`). 0 = normal scene, stage skipped.
     var snr: Double = 1000
     var lowLight: Float = 0
+    /// Share of `lowLight` that comes from the SNR (pedestal removal and exposure boost scale with it); the rest is
+    /// denoise-only (`LowLight.noiseStrength`: visible exposed noise on a scene that is not photon-free).
+    var lowLightGrade: Float = 1
     /// Coarse chroma-noise strength 0...1 from the same SNR (`ChromaNoise.strength`).
     var chromaNoise: Float = 0
     /// Median 2x2-cell luma sigma of the merged image in exposed units (after the exposure gain).
@@ -118,6 +121,7 @@ struct RenderParams {
     var mlMix: Float = 0
     /// Low-light stage strength (0 = off; from the image's SNR, see LowLight) and the user's exposure compensation (stops).
     var lowLight: Float = 0
+    var lowLightGrade: Float = 1
     var exposureEV: Float = 0
     /// Coarse chroma-noise stage strength (0 = off; see ChromaNoise).
     var chromaNoise: Float = 0

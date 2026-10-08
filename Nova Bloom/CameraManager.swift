@@ -233,6 +233,10 @@ final class CameraManager: NSObject, ObservableObject {
     private var saveFailures = 0
     private var motionStrikes = 0
     private var motionCheckedIndex = -1
+    /// ThermalPolicy bookkeeping of the running burst, and the thermal state read when it stopped. sessionQueue.
+    private var thermalPolicyState = ThermalPolicy.State()
+    private var thermalPausedSeconds = 0.0
+    private var thermalAtStop: String?
     private var burstPlannedTripod = false
     private var shortenedFromFrames: Int?
     private var freeBytesAtStart: Int64?
@@ -615,6 +619,7 @@ final class CameraManager: NSObject, ObservableObject {
                               mode: calibrationPlan != nil ? "calibration" : diagnostics ? "diagnostics" : (proRAW ? "proraw-fixed" : "bayer-fixed"),
                               plannedFrames: totalFrames)
         m.diagnostics = diagnostics
+        if diagnostics || calibrationPlan != nil { m.formatSurvey = DeviceCapabilities.formatSurvey() }
         m.exposureNote = manifestNote
         m.nightPlan = manifestNightPlan
         m.proRAW = proRAW ? true : nil
@@ -640,6 +645,9 @@ final class CameraManager: NSObject, ObservableObject {
         saveFailures = 0
         motionStrikes = 0
         motionCheckedIndex = -1
+        thermalPolicyState = ThermalPolicy.State()
+        thermalPausedSeconds = 0
+        thermalAtStop = nil
         stopReason = nil
         isFinishing = false
         burstPlannedTripod = tripod
@@ -951,6 +959,26 @@ final class CameraManager: NSObject, ObservableObject {
             sessionQueue.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.scheduleNextCapture() }
             return
         }
+        if nextSequenceIndex < plannedFrames.count, pendingCaptureIDs.isEmpty {
+            let level = ThermalPolicy.Level(ProcessInfo.processInfo.thermalState)
+            let decision = ThermalPolicy.decide(level: level, framesCaptured: framesReceived,
+                                                plannedFrames: plannedFrames.count, state: thermalPolicyState)
+            thermalPolicyState = decision.state
+            thermalPausedSeconds = decision.state.cooldownSeconds
+            switch decision.action {
+            case .proceed:
+                break
+            case .cooldown(let seconds):
+                NSLog("CameraManager: thermal state %@ after %d frames: cooling down %.0f s", String(describing: level), framesReceived, seconds)
+                DispatchQueue.main.async { self.burstProgress = "Device warm: cooling down…" }
+                sessionQueue.asyncAfter(deadline: .now() + seconds) { [weak self] in self?.scheduleNextCapture() }
+                return
+            case .stop:
+                thermalAtStop = CaptureDiagnostics.thermalDescription(ProcessInfo.processInfo.thermalState)
+                endBurstEarly(reason: BurstEndReason.thermal, message: "Device hot: ending burst early")
+                if isFinishing || !isCapturingBurst { return }
+            }
+        }
         if nextSequenceIndex < plannedFrames.count, pendingCaptureIDs.isEmpty,
            motionCheckedIndex != nextSequenceIndex {
             motionCheckedIndex = nextSequenceIndex
@@ -968,15 +996,8 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// Per-frame-boundary reasons to stop keeping what was captured: thermal (long bursts), the phone
-    /// being picked up during a tripod plan in Auto stability, or the disk filling up.
+    /// Per-frame-boundary reasons to stop keeping what was captured: the phone being picked up during a tripod plan in Auto stability, or the disk filling up.
     private func earlyEndReason() -> (String, String)? {
-        // Long (tripod) bursts run the sensor for a minute or more: stop early when the device reaches
-        // serious/critical thermal state.
-        if plannedFrames.count > NightExposurePlanner.nightMaxFrames, framesReceived >= NightExposurePlanner.minFrames,
-           ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue {
-            return (BurstEndReason.thermal, "Device hot: ending burst early")
-        }
         if framesReceived >= 1, DiskBudget.shouldStopBurst(available: DiskBudget.availableBytes()) {
             return (BurstEndReason.storage, "Storage almost full: ending burst early")
         }
@@ -1113,6 +1134,8 @@ final class CameraManager: NSObject, ObservableObject {
         m.endReason = stopReason
         m.updatedAt = Date()
         m.saveFailures = saveFailures > 0 ? saveFailures : nil
+        m.thermalPausedSeconds = thermalPausedSeconds > 0 ? thermalPausedSeconds : nil
+        m.endThermalState = thermalAtStop
         let started = min(nextSequenceIndex, m.plannedFrames)
         m.failedFrames = final ? max(0, started - m.frames.count) + m.frames.filter { $0.errorDescription != nil }.count : 0
         m.mismatchedFrames = m.frames.filter { !$0.exposureMatchesRequest }.count
@@ -1298,26 +1321,32 @@ final class CameraManager: NSObject, ObservableObject {
         let base = FrameStore.frameBaseName(index: record.index)
         let ext = record.isProRAW || record.dngFile != nil ? "dng" : "jpg"
         let fileURL = burstDir.appendingPathComponent("\(base).\(ext)")
+        let saveStart = ProcessInfo.processInfo.systemUptime
         do {
             try dngData.write(to: fileURL, options: .atomic)
             var rec = record
             if let cfa, !cfa.isEmpty {
                 // The DNG is the buffer >> 2, so DNG + the 2 dropped bits rebuild the plane exactly
-                // (~12.8 MB per frame instead of 35). Only when that is proven for this frame; else
-                // the plain plane is stored.
+                // (~12.8 MB per frame instead of 35). Only when the DNG proves this frame (every tile in
+                // an optimised build, a rotating sample in Debug); else the plain plane is stored.
+                let verification = RawFrameCodec.capturePolicy(frameIndex: rec.index)
                 if ext == "dng", let w = rec.pixelBuffer.width, let h = rec.pixelBuffer.height,
                    let residual = RawFrameCodec.makeResidual(plane: cfa, width: w, height: h,
-                                                             bitDepth: rec.pixelBuffer.bitDepth, dng: dngData) {
+                                                             bitDepth: rec.pixelBuffer.bitDepth, dng: dngData,
+                                                             verification: verification) {
                     let lsbURL = burstDir.appendingPathComponent("\(base).\(RawFrameCodec.residualExtension)")
                     try residual.write(to: lsbURL, options: .atomic)
                     rec.pixelBuffer.cfaFile = lsbURL.lastPathComponent
+                    if case .sampled(let tiles, _) = verification { rec.rawCheck = "sampled\(tiles)" } else { rec.rawCheck = "full" }
                 } else {
                     let cfaURL = burstDir.appendingPathComponent("\(base).\(RawFrameCodec.legacyExtension)")
                     try cfa.write(to: cfaURL, options: .atomic)
                     rec.pixelBuffer.cfaFile = cfaURL.lastPathComponent
+                    rec.rawCheck = "cfa-fallback"
                 }
             }
             rec.dngFile = fileURL.lastPathComponent
+            rec.saveSeconds = ProcessInfo.processInfo.systemUptime - saveStart
             // The sidecar is the commit marker: written last (atomically), so a frame exists for the
             // loaders only when its DNG and .lsb/.cfa are already on disk.
             guard CaptureDiagnostics.writeJSON(rec, to: burstDir.appendingPathComponent("\(base).json")) else {

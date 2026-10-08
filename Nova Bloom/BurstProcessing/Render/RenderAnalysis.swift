@@ -31,6 +31,12 @@ enum RenderAnalysis {
     /// Fraction of 8x8-pixel blocks that must pass the validity test for the white-balance estimate to count
     /// at all / fully (smoothstep).
     static let minValidFraction: Double = 0.01
+    /// Block size (2x2 cells) of the white-balance fallback for photon-starved scenes.
+    static let coarseWBBlock = 16
+    /// Photon-starved scenes (merged SNR below `hopelessSNRHi`, fully at `hopelessSNRLo`) may move the white balance
+    /// up to `hopelessMaxLogGain` (log) from as-shot instead of 15%.
+    static let hopelessSNRLo = 1.0, hopelessSNRHi = 2.0
+    static let hopelessMaxLogGain = log(1.5)
     static let fullValidFraction: Double = 0.10
     /// Magenta-tint correction from the brightest `tintBrightFraction` of valid blocks: strength and cap (log).
     static let tintBrightFraction = 0.25
@@ -52,6 +58,9 @@ enum RenderAnalysis {
     /// Bright-end SNR (`LowLight.peakSNR`) range over which the cap relaxes to `litNoiseSigma`.
     static let peakLo = 0.5, peakHi = 2.5
     static let litNoiseSigma = 0.15
+    /// Peak SNR range over which the low-light stage's pedestal removal / exposure boost fades out (structure exists).
+    static let structureLo = 1.0, structureHi = 4.0
+    static let structuredMaxStrength: Float = 0.8
     /// Warmth retention at low key (stock keeps lamp colour a little more than our 0.5 default).
     static let lowKeyWarmth = 0.58
     /// Low-key green -> magenta bias (log gain on R and B), see `plan`.
@@ -213,11 +222,12 @@ enum RenderAnalysis {
     /// result at most 15% from what the camera measured: warm light stays warm.
     static func whiteBalance(_ q: QuadImage, offsets: [Double], asShot: [Double],
                              strength: Double = 0.5, maxLogGain: Double = log(1.15),
-                             maxCoolLogGain: Double = log(1.04)) -> WhiteBalanceEstimate {
+                             maxCoolLogGain: Double = log(1.04), blockSize: Int = 4,
+                             tintCap: Double = tintMaxLogGain) -> WhiteBalanceEstimate {
         let have = asShot.count >= 3 && asShot.allSatisfy { $0 > 1e-6 }
         let n0 = have ? [asShot[0] / asShot[1], 1, asShot[2] / asShot[1]] : [1.0, 1.0, 1.0]
         let off = offsets.map { Float($0) }
-        let bm = blockMeans(q, size: 4)       // 8x8-pixel blocks: 8x noise reduction for the edge term
+        let bm = blockMeans(q, size: blockSize)       // 8x8-pixel blocks (default): 8x noise reduction for the edge term
         let n = bm.w * bm.h
         guard n > 16 else {
             return WhiteBalanceEstimate(neutral: n0, logCorrection: [0, 0], rawLogDelta: [0, 0], validFraction: 0)
@@ -294,7 +304,7 @@ enum RenderAnalysis {
                 let both = (log(tr / tg / n0[0]) < 0 && log(tb / tg / n0[2]) < 0)
                 // 3% dead zone on the green side: scenes with a neutral wall (m ~ 0) stay bit-for-bit as before.
                 let mg = both ? min(m + greenTintDeadZone, 0) : 0
-                tint = min(max(tintStrength * confidence * (m > 0 ? m : mg), -greenTintMaxLogGain), tintMaxLogGain)
+                tint = min(max(tintStrength * confidence * (m > 0 ? m : mg), -greenTintMaxLogGain), tintCap)
             }
         }
         cR += tint; cB += tint
@@ -357,12 +367,36 @@ enum RenderAnalysis {
         let off = darkOffsets(q, neutral: asShotNeutral)
         let wbStrength = ProcessInfo.processInfo.environment["NOVA_WB_STRENGTH"].flatMap(Double.init) ?? 0.5   // debug
         var wb = whiteBalance(q, offsets: off, asShot: asShotNeutral, strength: wbStrength)
+        if wb.validFraction < minValidFraction {
+            // Hopeless at 8x8 pixels (almost no block above its noise): the same estimate on 32x32-pixel blocks, which
+            // have 4x the SNR, still sees the dominant lit surface (and its green deficit / tint).
+            let coarse = whiteBalance(q, offsets: off, asShot: asShotNeutral, strength: wbStrength, blockSize: coarseWBBlock)
+            if coarse.validFraction >= minValidFraction { wb = coarse }
+        }
         if ProcessInfo.processInfo.environment["NOVA_DEBUG"] != nil {
             print(String(format: "wb: raw log delta R %.3f B %.3f, applied R %.3f B %.3f, valid %.2f", wb.rawLogDelta[0], wb.rawLogDelta[1], wb.logCorrection[0], wb.logCorrection[1], wb.validFraction))
         }
         var color = DNGColor.cameraToP3(neutral: wb.neutral, cm1: colorMatrix1, cm2: colorMatrix2)
-        let (snr, sigma) = LowLight.snrAndSigma(q, offsets: off, neutral: wb.neutral, matrix: color.matrix.m)
-        let low = LowLight.strength(snr: snr)
+        var (snr, sigma) = LowLight.snrAndSigma(q, offsets: off, neutral: wb.neutral, matrix: color.matrix.m)
+        // Photon-starved scenes: the black pedestal is known only to a fraction of a count, which is a large colour
+        // error (x2.8 on blue after white balance) against ~3 counts of signal. The dominant lit surface is then
+        // a better colour reference than the as-shot neutral: let the tint / temperature estimate move further.
+        let hopeless = 1 - LowLight.smoothstep(hopelessSNRLo, hopelessSNRHi, snr)
+        if hopeless > 0 {
+            let budget = log(1.15) + hopeless * (hopelessMaxLogGain - log(1.15))
+            var again = whiteBalance(q, offsets: off, asShot: asShotNeutral, strength: wbStrength, maxLogGain: budget,
+                                     tintCap: budget)
+            if again.validFraction < minValidFraction {
+                again = whiteBalance(q, offsets: off, asShot: asShotNeutral, strength: wbStrength, maxLogGain: budget,
+                                     blockSize: coarseWBBlock, tintCap: budget)
+            }
+            if again.validFraction >= minValidFraction {
+                wb = again
+                color = DNGColor.cameraToP3(neutral: wb.neutral, cm1: colorMatrix1, cm2: colorMatrix2)
+                (snr, sigma) = LowLight.snrAndSigma(q, offsets: off, neutral: wb.neutral, matrix: color.matrix.m)
+            }
+        }
+        let snrLow = LowLight.strength(snr: snr)
         let key = lowKey(snr: snr)
         // Low key only: a small green -> magenta bias (R and B gains up together). Stock Night renders a warm-lit
         // wall a touch magenta of neutral; our as-shot/gray-world balance leaves it olive (wall a* -3 vs -1.5).
@@ -394,7 +428,15 @@ enum RenderAnalysis {
         plan.temperature = color.temperature
         plan.autoExposureGain = auto
         plan.snr = snr
+        // Denoise-only share: a scene that is not photon-free (SNR ~1) can still show noise at the exposed gain.
+        let noiseLow = LowLight.noiseStrength(exposedSigma: sigma * gain, snr: snr)
+        let structureFree = 1 - Float(LowLight.smoothstep(structureLo, structureHi, peak))
+        // With structure the smoothing stops short of full strength: a little grain keeps more of it than mush.
+        let low = min(max(snrLow, noiseLow), structuredMaxStrength + (1 - structuredMaxStrength) * structureFree)
         plan.lowLight = low
+        // Pedestal removal and the exposure boost are for frames without any structure; when the bright end
+        // clearly stands out of the noise (peak SNR on 8x8 blocks) only the smoothing is used.
+        plan.lowLightGrade = low > 0 ? snrLow * structureFree / low : 1
         plan.lowKey = key
         plan.chromaNoise = ChromaNoise.strength(snr: snr)
         plan.exposureGain = gain
