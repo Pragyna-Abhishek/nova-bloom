@@ -14,7 +14,7 @@ enum BurstExportError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .missingFiles:
-            return "One or more burst files could not be located on disk."
+            return "One or more burst files could not be located on disk (raw frames are removed after processing when \"Free space after processing\" is on)."
         case .unableToCreateFolder:
             return "Failed to create export folder."
         }
@@ -158,7 +158,22 @@ struct BurstExporter {
 
     private static func writeSnapshot(_ snapshot: BurstSnapshot) throws -> URL {
         let fm = FileManager.default
+        // Exports are full copies of the burst (hundreds of MB): drop leftovers of earlier exports
+        // and never leave a half-written folder behind.
+        for name in (try? fm.contentsOfDirectory(atPath: fm.temporaryDirectory.path)) ?? [] where name.hasPrefix("Burst-") {
+            try? fm.removeItem(at: fm.temporaryDirectory.appendingPathComponent(name))
+        }
         let baseDir = fm.temporaryDirectory.appendingPathComponent("Burst-\(snapshot.id.uuidString)")
+        do {
+            return try writeSnapshot(snapshot, into: baseDir)
+        } catch {
+            try? fm.removeItem(at: baseDir)
+            throw error
+        }
+    }
+
+    private static func writeSnapshot(_ snapshot: BurstSnapshot, into baseDir: URL) throws -> URL {
+        let fm = FileManager.default
         if fm.fileExists(atPath: baseDir.path) {
             try fm.removeItem(at: baseDir)
         }
@@ -180,10 +195,10 @@ struct BurstExporter {
             }
             try fm.copyItem(at: frame.sourceURL, to: destination)
 
-            // Raw CFA plane and per-frame JSON sidecar, when present next to the DNG.
+            // Raw plane (.cfa, or .lsb residual that completes the DNG) and per-frame JSON sidecar, when present.
             let base = frame.sourceURL.deletingPathExtension()
             let destBase = destination.deletingPathExtension()
-            for sidecarExt in ["cfa", "json"] {
+            for sidecarExt in [RawFrameCodec.legacyExtension, RawFrameCodec.residualExtension, "json"] {
                 let src = base.appendingPathExtension(sidecarExt)
                 if fm.fileExists(atPath: src.path) {
                     let dst = destBase.appendingPathExtension(sidecarExt)

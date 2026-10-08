@@ -64,12 +64,14 @@ enum TonePlanner {
     /// luminance, so the darkest real regions render black instead of a residual-offset grey after the
     /// large exposure gain. Capped at 0.02 and at 30% of the median so scenes without true blacks
     /// are barely touched.
-    static func blackPoint(low: FloatPlane) -> Float {
+    static func blackPoint(low: FloatPlane, floor: Float = 0) -> Float {
         guard low.data.count >= 64 else { return 0 }
         let sorted = low.data.sorted()
         let p = sorted[Int(Double(sorted.count - 1) * 0.002)]
         let median = sorted[sorted.count / 2]
-        return max(min(0.9 * p, 0.02, 0.3 * median), 0)
+        // `floor` = noise floor of very dark stacks: pure noise (zero-mean) is rectified by the per-channel
+        // clamps and would show as bright speckle in the blacks, so it maps to black. Not capped by the median.
+        return max(min(0.9 * p, 0.02, 0.3 * median), floor, 0)
     }
 
     /// Edge-aware smoothing of log2 luminance and the resulting multiplicative shadow-lift gain.
@@ -78,7 +80,7 @@ enum TonePlanner {
         var gain = FloatPlane(width: w, height: h, fill: 1)
         let maxEV = p.maxShadowLiftEV * p.shadowLift
         guard maxEV > 1e-4 else { return gain }
-        let bp = blackPoint(low: low)
+        let bp = blackPoint(low: low, floor: p.blackFloor)
         let logL = low.data.map { log2(max($0 - bp, 1e-4)) }
         let R = 6
         let inv2s = 1 / Float(2 * 3 * 3), inv2r = 1 / Float(2 * 0.8 * 0.8)

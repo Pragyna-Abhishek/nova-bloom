@@ -89,6 +89,11 @@ enum FullResRenderer {
         }
         var params = RenderParams(settings: settings)
         params.lowLight = settings.lowLightDenoise ? plan.lowLight : 0
+        if let f = ProcessInfo.processInfo.environment["NOVA_FORCE_LOWLIGHT"], let v = Float(f) { params.lowLight = v }   // debug
+        // The low-light stage already shrinks chroma hard; the coarse chroma stage covers the gap above it.
+        // Scaled by the user's chroma-denoise setting (full at the default 0.8).
+        params.chromaNoise = plan.chromaNoise * (1 - params.lowLight) * min(params.chromaStrength / 0.8, 1)
+        params.blackFloor = Float(plan.noiseSigma) * plan.chromaNoise * RenderConstants.blackFloorSigmas
         return (plan, params)
     }
 
@@ -115,11 +120,12 @@ enum RenderPipelineCPU {
         var demosaiced = DemosaicCPU.run(samples: samples, variance: variance, plan: plan)
         if let superRes { SuperResolution.blend(&demosaiced, with: superRes, plan: plan) }
         if params.lowLight > 0.001 { demosaiced = LowLightCPU.run(demosaiced, strength: params.lowLight, exposureCompensation: params.exposureEV) }
+        if params.chromaNoise > 0.001 { demosaiced = ChromaNoiseCPU.run(demosaiced, strength: params.chromaNoise) }
         let denoised = DenoiseCPU.denoise(demosaiced, params: params)
         let low = TonePlanner.lowLuma(denoised, matrix: plan.camToP3)
         let gain = TonePlanner.gainMap(low: low, params: params)
         var params = params
-        params.blackPoint = TonePlanner.blackPoint(low: low)
+        params.blackPoint = TonePlanner.blackPoint(low: low, floor: params.blackFloor)
         let tone = PixelBuffer16(width: plan.width, height: plan.height)
         let lin = PixelBuffer16(width: plan.width, height: plan.height)
         TonePlanner.apply(denoised, matrix: plan.camToP3, gainMap: gain, params: params, tone: tone, linear: lin)

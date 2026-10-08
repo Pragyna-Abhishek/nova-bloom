@@ -17,9 +17,12 @@ enum CameraManagerError: LocalizedError {
     case noCameraAvailable
     case sessionNotRunning
     case captureStalled
+    case insufficientStorage(needed: Int64, available: Int64)
 
     var errorDescription: String? {
         switch self {
+        case .insufficientStorage(let needed, let available):
+            return "Not enough storage for a burst: \(DiskBudget.format(available)) free, about \(DiskBudget.format(needed)) needed. Delete raw frames or old bursts in the gallery."
         case .captureStalled:
             return "The camera stopped delivering frames at these exposure settings. Try a lower Max ISO."
         case .authorizationDenied:
@@ -91,6 +94,8 @@ struct CustomExposureEntry: Identifiable, Codable {
 final class CameraManager: NSObject, ObservableObject {
     @Published var isSessionRunning = false
     @Published var lastError: Error?
+    /// Shown as an alert when a burst is refused for lack of disk space.
+    @Published var storageAlert: String?
     @Published var latestPreviewImage: UIImage?
     @Published private(set) var authorizationStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
     /// Frame count; with the auto night plan this is the maximum number of long frames.
@@ -121,6 +126,12 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var stabilityMode: StabilityMode = StabilityMode(rawValue: UserDefaults.standard.string(forKey: "nb.stabilityMode") ?? "") ?? .auto {
         didSet { UserDefaults.standard.set(stabilityMode.rawValue, forKey: "nb.stabilityMode") }
     }
+    /// Total exposure budget for tripod night bursts (24/48/60 s of 1 s frames). Default Long.
+    @Published var tripodLength: TripodLength = TripodLength(rawValue: UserDefaults.standard.integer(forKey: "nb.tripodLength")) ?? .long {
+        didSet { UserDefaults.standard.set(tripodLength.rawValue, forKey: "nb.tripodLength") }
+    }
+    /// Frame cap of the current night plan (30 handheld; 30/60/75 tripod), for Settings.
+    @Published private(set) var nightPlanFrameCap: Int = NightExposurePlanner.nightMaxFrames
     /// Night-plan ISO ceiling when photon-starved: 3200, 6400 or 0 (device max). Normal ceiling stays 3200.
     @Published var maxISOSetting: Int = {
         let v = UserDefaults.standard.integer(forKey: "nb.maxISOSetting")
@@ -424,6 +435,23 @@ final class CameraManager: NSObject, ObservableObject {
     private func prepareBurstSession(totalFrames requestedFrames: Int) -> Bool {
         plannedFrames = makeExposurePlan(frameCount: requestedFrames)
         guard !plannedFrames.isEmpty else { return false }
+        // Disk space: shorten the plan to what fits (keeping DiskBudget.reserveBytes free) or refuse.
+        if let available = DiskBudget.availableBytes() {
+            switch DiskBudget.decide(planned: plannedFrames.count, available: available,
+                                     allowShortening: calibrationPlan == nil) {
+            case .proceed:
+                break
+            case .shortened(let frames, let planned):
+                plannedFrames = Array(plannedFrames.prefix(frames))
+                let note = "Low storage (\(DiskBudget.format(available)) free): capturing \(frames) of \(planned) frames."
+                DispatchQueue.main.async { self.exposureWarning = note }
+            case .insufficient(let needed, let have):
+                DispatchQueue.main.async {
+                    self.storageAlert = CameraManagerError.insufficientStorage(needed: needed, available: have).errorDescription
+                }
+                return false
+            }
+        }
         // The auto night plan chooses its own frame count (requestedFrames is then a maximum).
         let totalFrames = plannedFrames.count
         burstIsProRAW = calibrationPlan == nil && captureProRAW && tryRaw && photoOutput.isAppleProRAWEnabled
@@ -566,15 +594,25 @@ final class CameraManager: NSObject, ObservableObject {
         meterLock.lock()
         let preview = latestPreviewStats
         meterLock.unlock()
+        // The frame cap depends on whether the plan will be tripod-style, which needs the same still check
+        // the planner makes.
+        let gyro = currentGyroRMS()
+        var probe = NightExposurePlanner.Input(meteredISO: 1, meteredShutter: 1, limits: limits, preview: nil,
+                                               now: 0, stability: stabilityMode, gyroRMS: gyro,
+                                               maxFrames: 1, protectHighlights: false)
+        probe.tripodLength = tripodLength
+        let nightFrameCap = NightExposurePlanner.frameCap(tripod: NightExposurePlanner.isStill(probe).still,
+                                                          tripodLength: tripodLength)
         let input = NightExposurePlanner.Input(meteredISO: Double(device.iso),
                                                meteredShutter: device.exposureDuration.seconds,
                                                limits: limits,
                                                preview: preview,
                                                now: ProcessInfo.processInfo.systemUptime,
                                                stability: stabilityMode,
-                                               gyroRMS: currentGyroRMS(),
-                                               maxFrames: max(1, min(max(maxFrames, NightExposurePlanner.nightMaxFrames), 100)),
+                                               gyroRMS: gyro,
+                                               maxFrames: max(1, min(max(maxFrames, nightFrameCap), 100)),
                                                protectHighlights: protectHighlights,
+                                               tripodLength: tripodLength,
                                                // No escalation past 3200: on the 16 Pro the analog gain tops
                                                // out near ISO 430 (DNG BaselineExposure carries the rest), so
                                                // higher ISO gives identical raw data, and ISO 12096 at 1 s
@@ -590,7 +628,10 @@ final class CameraManager: NSObject, ObservableObject {
                   !self.manualISOEnabled, !self.manualShutterEnabled, !self.useCustomPlan else { return }
             guard let plan = self.computeNightPlan(maxFrames: self.burstCount) else { return }
             let text = NightExposurePlanner.summary(plan)
+            let cap = max(self.burstCount, NightExposurePlanner.frameCap(
+                tripod: plan.record.tripod, tripodLength: self.tripodLength))
             DispatchQueue.main.async {
+                if self.nightPlanFrameCap != cap { self.nightPlanFrameCap = cap }
                 if self.autoPlanDescription != text { self.autoPlanDescription = text }
             }
         }
@@ -768,6 +809,16 @@ final class CameraManager: NSObject, ObservableObject {
 
     private func scheduleNextCapture() {
         guard isCapturingBurst else { return }
+        // Long (tripod) bursts run the sensor for a minute or more: stop early, keeping the captured
+        // frames, when the device reaches serious/critical thermal state.
+        if plannedFrames.count > NightExposurePlanner.nightMaxFrames, framesReceived >= NightExposurePlanner.minFrames,
+           nextSequenceIndex < plannedFrames.count, pendingCaptureIDs.isEmpty,
+           ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue {
+            plannedFrames = Array(plannedFrames.prefix(nextSequenceIndex))
+            DispatchQueue.main.async { self.burstProgress = "Device hot: ending burst early" }
+            finishBurstIfNeeded()
+            return
+        }
         if chunkDelay > 0 {
             sessionQueue.asyncAfter(deadline: .now() + chunkDelay) { [weak self] in
                 self?.captureNextPhoto()
@@ -1008,9 +1059,20 @@ final class CameraManager: NSObject, ObservableObject {
             try dngData.write(to: fileURL, options: .atomic)
             var rec = record
             if let cfa, !cfa.isEmpty {
-                let cfaURL = burstDir.appendingPathComponent("\(base).cfa")
-                try cfa.write(to: cfaURL, options: .atomic)
-                rec.pixelBuffer.cfaFile = cfaURL.lastPathComponent
+                // The DNG is the buffer >> 2, so DNG + the 2 dropped bits rebuild the plane exactly
+                // (~12.8 MB per frame instead of 35). Only when that is proven for this frame; else
+                // the plain plane is stored.
+                if ext == "dng", let w = rec.pixelBuffer.width, let h = rec.pixelBuffer.height,
+                   let residual = RawFrameCodec.makeResidual(plane: cfa, width: w, height: h,
+                                                             bitDepth: rec.pixelBuffer.bitDepth, dng: dngData) {
+                    let lsbURL = burstDir.appendingPathComponent("\(base).\(RawFrameCodec.residualExtension)")
+                    try residual.write(to: lsbURL, options: .atomic)
+                    rec.pixelBuffer.cfaFile = lsbURL.lastPathComponent
+                } else {
+                    let cfaURL = burstDir.appendingPathComponent("\(base).\(RawFrameCodec.legacyExtension)")
+                    try cfa.write(to: cfaURL, options: .atomic)
+                    rec.pixelBuffer.cfaFile = cfaURL.lastPathComponent
+                }
             }
             rec.dngFile = fileURL.lastPathComponent
             CaptureDiagnostics.writeJSON(rec, to: burstDir.appendingPathComponent("\(base).json"))

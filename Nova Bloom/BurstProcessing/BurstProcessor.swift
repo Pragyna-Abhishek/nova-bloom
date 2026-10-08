@@ -87,6 +87,12 @@ final class BurstProcessor {
             throw NSError(domain: "BurstProcessor", code: -2, userInfo: [NSLocalizedDescriptionKey: "Burst has no frames"])
         }
 
+        if let dir = samples.first?.url.deletingLastPathComponent(), BurstStorage.rawFramesRemoved(in: dir),
+           !FileManager.default.fileExists(atPath: samples[0].url.path) {
+            throw NSError(domain: "BurstProcessor", code: -4,
+                          userInfo: [NSLocalizedDescriptionKey: "The raw frames of this burst were deleted to free space, so it cannot be processed again."])
+        }
+
         // Sensor-domain path: own decode + robust inverse-variance stack + own render. Returns nil
         // for legacy bursts without .cfa frames (or when disabled), which use the path below.
         if settings.useBayerMerge,
@@ -140,7 +146,10 @@ final class BurstProcessor {
                              settings: ProcessingSettings) throws -> [FrameSample] {
         guard let set = burst.photos as? Set<CapturedPhoto> else { return [] }
         let sorted = set.sorted { $0.sequenceIndex < $1.sequenceIndex }
-        let limited = sorted.prefix(settings.maxFrameCount)
+        // The Bayer merge streams every frame (one mmap'd .cfa at a time), so it merges the whole burst:
+        // a 48-60 frame tripod night burst must not be cut to `maxFrameCount`. The limit only applies to
+        // the legacy single-frame path, which uses just the reference frame anyway.
+        let limited = settings.useBayerMerge ? sorted[...] : sorted.prefix(settings.maxFrameCount)
         return try limited.map { try FrameSample(photo: $0) }
     }
 }

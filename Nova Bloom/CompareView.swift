@@ -32,7 +32,7 @@ struct CompareSource: Identifiable, Hashable {
     static func sources(for session: BurstSession) -> [CompareSource] {
         var result: [CompareSource] = []
         let photos = ((session.photos as? Set<CapturedPhoto>) ?? []).sorted { $0.sequenceIndex < $1.sequenceIndex }
-        if let ref = photos.first, let path = ref.fileURL {
+        if let ref = photos.first, let path = ref.fileURL, FileManager.default.fileExists(atPath: FrameStore.resolve(path).path) {
             result.append(CompareSource(id: "ref", title: "Apple-developed reference", url: FrameStore.resolve(path)))
         }
         let outputs = ((session.processedOutputs as? Set<ProcessedOutput>) ?? [])

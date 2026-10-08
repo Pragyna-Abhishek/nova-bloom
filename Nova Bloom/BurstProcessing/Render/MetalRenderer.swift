@@ -95,7 +95,8 @@ final class MetalRenderer {
         let a = LowLightCPU.analyse(low: raw, lw: lw, lh: lh, strength: rp.lowLight, exposureCompensation: rp.exposureEV)
         lp.mix = SIMD4(rp.lowLight, a.pedestal, a.gain, LowLightCPU.ApplyParams(strength: 0, pedestal: 0, gain: 1).chromaScale)
         lp.chromaOff = a.chromaFit
-        lp.misc = SIMD4(a.meanY, 0, 0, 0)
+        let sc = LowLightCPU.ApplyParams(strength: 0, pedestal: 0, gain: 1).shadowChroma
+        lp.misc = SIMD4(a.meanY, sc.x, sc.y, LowLightCPU.blockSigmaRatio)
         if ProcessInfo.processInfo.environment["NOVA_DEBUG"] != nil {
             let n = lw * lh
             let ys = (0..<n).map { raw[$0 * 4] }, ds = (0..<n).map { a.denoised[$0 * 4] }, al = (0..<n).map { raw[$0 * 4 + 3] }
@@ -112,6 +113,32 @@ final class MetalRenderer {
         }
         let next = try tex(w, h, .rgba16Float)
         try await pass("rd_ll_apply", width: w, height: h, textures: [work, rawTex, dnTex, next], params: lp)
+        return next
+    }
+
+    private func chromaNoise(_ work: MTLTexture, w: Int, h: Int, strength: Float) async throws -> MTLTexture {
+        let B = ChromaNoise.block
+        let lw = (w + B - 1) / B, lh = (h + B - 1) / B
+        var lp = RDLowLightParams(mix: SIMD4(strength, 0, 0, 0), chromaOff: .zero, misc: .zero,
+                                  keep: SIMD4(ChromaNoise.shadowLo, ChromaNoise.shadowHi, 0, 0),
+                                  dims: SIMD4(Int32(w), Int32(h), Int32(lw), Int32(lh)))
+        let rawTex = try tex(lw, lh, .rgba32Float)
+        try await pass("rd_ll_down", width: lw, height: lh, textures: [work, rawTex], params: lp)
+        var raw = [Float](repeating: 0, count: lw * lh * 4)
+        raw.withUnsafeMutableBytes {
+            rawTex.getBytes($0.baseAddress!, bytesPerRow: lw * 16, from: MTLRegionMake2D(0, 0, lw, lh), mipmapLevel: 0)
+        }
+        let a = ChromaNoiseCPU.analyse(low: raw, lw: lw, lh: lh, strength: strength)
+        lp.mix.y = a.evidenceFloor
+        if ProcessInfo.processInfo.environment["NOVA_DEBUG"] != nil {
+            print(String(format: "chroma noise s=%.2f band factors %@", strength,
+                         a.bandFactors.map { String(format: "%.2f", $0) }.joined(separator: " ")))
+        }
+        a.correction.withUnsafeBytes {
+            rawTex.replace(region: MTLRegionMake2D(0, 0, lw, lh), mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: lw * 16)
+        }
+        let next = try tex(w, h, .rgba16Float)
+        try await pass("rd_cn_apply", width: w, height: h, textures: [work, rawTex, next], params: lp)
         return next
     }
 
@@ -141,6 +168,10 @@ final class MetalRenderer {
         // Very low SNR: multi-scale denoise on a block-averaged copy, then recombine (LowLight.swift).
         if rp.lowLight > 0.001 {
             work = try await lowLight(work, w: w, h: h, rp: rp)
+        }
+        // Moderately dark: coarse colour blotches (ChromaNoise.swift).
+        if rp.chromaNoise > 0.001 {
+            work = try await chromaNoise(work, w: w, h: h, strength: rp.chromaNoise)
         }
 
         // Experimental learned denoiser: replaces the strong classic stages (which then run lighter).
@@ -209,7 +240,10 @@ final class MetalRenderer {
             lowTex.getBytes($0.baseAddress!, bytesPerRow: tw * 4, from: MTLRegionMake2D(0, 0, tw, th), mipmapLevel: 0)
         }
         let gain = TonePlanner.gainMap(low: low, params: rp)
-        tp.curve.w = TonePlanner.blackPoint(low: low)
+        tp.curve.w = TonePlanner.blackPoint(low: low, floor: rp.blackFloor)
+        if ProcessInfo.processInfo.environment["NOVA_DEBUG"] != nil {
+            print(String(format: "black point %.6f (floor %.6f) low-res luma p0.2 %.6f p50 %.6f", tp.curve.w, rp.blackFloor, LowLightCPU.percentile(low.data, 0.002), LowLightCPU.percentile(low.data, 0.5)))
+        }
         let gainTex = try tex(tw, th, .r32Float)
         gain.data.withUnsafeBytes {
             gainTex.replace(region: MTLRegionMake2D(0, 0, tw, th), mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: tw * 4)

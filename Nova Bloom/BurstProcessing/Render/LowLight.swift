@@ -43,6 +43,11 @@ enum LowLight {
     /// structure above the noise). The spread is needed because in very dark scenes the black pedestal
     /// is uncertain by a fraction of sigma, so the median alone says nothing (it is often negative).
     static func snr(_ q: QuadImage, offsets: [Double], neutral: [Double], matrix m: [Double]) -> Double {
+        snrAndSigma(q, offsets: offsets, neutral: neutral, matrix: m).snr
+    }
+
+    /// `snr` plus the median residual sigma of the 2x2-cell luma (before exposure gain).
+    static func snrAndSigma(_ q: QuadImage, offsets: [Double], neutral: [Double], matrix m: [Double]) -> (snr: Double, sigma: Double) {
         let count = q.width * q.height
         let step = max(1, count / 200_000)
         let k = DNGColor.p3Luma
@@ -58,14 +63,14 @@ enum LowLight {
             i += step
         }
         ys.sort(); ss.sort()
-        guard !ys.isEmpty else { return 1000 }
+        guard !ys.isEmpty else { return (1000, 0) }
         let sig = Double(ss[ss.count / 2])
-        guard sig > 1e-12 else { return 1000 }
+        guard sig > 1e-12 else { return (1000, 0) }
         let n = ys.count
         let iqr = Double(ys[n * 3 / 4] - ys[n / 4])
         let noiseIQR = 1.349 * sig
         let spread = (max(iqr * iqr - noiseIQR * noiseIQR, 0)).squareRoot() / sig
-        return max(Double(ys[n / 2]) / sig, spread)
+        return (max(Double(ys[n / 2]) / sig, spread), sig)
     }
 
     /// Detail kept at full resolution for a pixel whose denoised luma / sigma is `snr` (strength s).
@@ -94,6 +99,8 @@ enum LowLightCPU {
     /// Noise of a block mean relative to the naive sigma / sqrt(64): demosaic and merge correlate neighbours.
     static let blockNoiseFactor: Float = 1.25
     /// Chroma sigma / luma sigma of block means (RenderConstants.lumaLowOverChromaLow inverted).
+    /// Block-mean sigma / pixel sigma.
+    static let blockSigmaRatio: Float = blockNoiseFactor / Float(LowLight.block)
     static let chromaOverLuma: Float = 1 / RenderConstants.lumaLowOverChromaLow
     /// Noise std of the band-pass (G_k - up(G_{k+1})) relative to sigma of G_k.
     static let bandNoiseFactor: Float = 0.9
@@ -101,11 +108,11 @@ enum LowLightCPU {
     static let lumaOvershrink: Float = 3
     static let chromaOvershrink: Float = 12
     /// Fraction of the global chroma cast removed at full strength.
-    static let chromaNeutralisation: Float = 1
+    static let chromaNeutralisation: Float = 0
     static let minTopSize = 12
     static let maxLevels = 6
     /// Percentiles of the denoised luma used for pedestal and exposure; target for the bright percentile.
-    static let pedestalPercentile: Float = 0.10
+    static let pedestalPercentile: Float = 0.30
     static let brightPercentile: Float = 0.98
     static let brightTarget: Float = 0.25
     static let gainRange: ClosedRange<Float> = 1...64
@@ -231,7 +238,10 @@ enum LowLightCPU {
         let c2 = denoisePlane(ch[2], sigma: sc, overshrink: chromaOvershrink, strength: strength)
         var out = [Float](repeating: 0, count: n * 4)
         for i in 0..<n { out[i * 4] = y.d[i]; out[i * 4 + 1] = c1.d[i]; out[i * 4 + 2] = c2.d[i] }
-        let ped = percentile(y.d, pedestalPercentile)
+        // Never negative: dark stacks have a negative denoised median (the black pedestal is uncertain by a fraction of
+        // sigma); subtracting a negative pedestal would add grey to the whole image, haze the blacks and desaturate
+        // lit colours (ratios converge to 1). Pixels below zero simply clip to black.
+        let ped = max(percentile(y.d, pedestalPercentile), 0)
         let hi = percentile(y.d, brightPercentile) - ped
         let wanted = hi > 1e-9 ? brightTarget * exp2(exposureCompensation) / hi : 1
         // Chroma that is merely a function of luma (a per-channel black error scales into a colour that varies
@@ -270,7 +280,10 @@ enum LowLightCPU {
         var chromaFit: SIMD4<Float> = .zero
         var meanY: Float = 0
         /// Chroma kept at full strength (<1 desaturates very noisy images a little).
-        var chromaScale: Float = 0.7
+        var chromaScale: Float = 1
+        /// Chroma fades out where the denoised luma above the pedestal is below this many block sigmas
+        /// (smoothstep lo...hi): near-black areas are neutral, a lit warm wall keeps its colour.
+        var shadowChroma: SIMD2<Float> = SIMD2(0, 1.5)
         /// Pixel SNR range over which luma / chroma detail fades in (smoothstep lo...hi).
         var lumaKeep: SIMD2<Float> = SIMD2(0.5, 2.5)
         var chromaKeep: SIMD2<Float> = SIMD2(1.5, 6)
@@ -314,8 +327,10 @@ enum LowLightCPU {
                     let dark = 1 - LowLight.detailKeep(snr: snr, lo: p.chromaKeep.x, hi: p.chromaKeep.y)   // 1 where the colour is untrustworthy
                     let cs = 1 + s * dark * (p.chromaScale - 1)
                     let dY = q.x - p.meanY
-                    let c1 = (C1 + s * (t1 - C1 - dark * (p.chromaFit.x + p.chromaFit.z * dY))) * g * cs
-                    let c2 = (C2 + s * (t2 - C2 - dark * (p.chromaFit.y + p.chromaFit.w * dY))) * g * cs
+                    let bsnr = max(q.x - p.pedestal, 0) / (sig * LowLightCPU.blockSigmaRatio)
+                    let cf = 1 - s * (1 - LowLight.detailKeep(snr: bsnr, lo: p.shadowChroma.x, hi: p.shadowChroma.y))
+                    let c1 = (C1 + s * (t1 - C1 - dark * (p.chromaFit.x + p.chromaFit.z * dY))) * g * cs * cf
+                    let c2 = (C2 + s * (t2 - C2 - dark * (p.chromaFit.y + p.chromaFit.w * dY))) * g * cs * cf
                     o[i] = Yn + c1; o[i + 2] = Yn + c2; o[i + 1] = Yn - 0.5 * (c1 + c2)
                     o[i + 3] = d[i + 3] * g * max(1 - s * (1 - aY), 0.05)
                 }

@@ -19,7 +19,7 @@
 //     and never less than the old AE-based value.
 //   * ae-floor-max-budget: AE pinned and the preview is absent, stale or below minUsableMean, so the
 //     deficit is only a lower bound: plan the longest shutter and the mode's maximum total budget
-//     (tripod 24 s, handheld 4 s), and raise the ISO ceiling per the Max ISO setting if still short.
+//     (tripod: the Tripod length budget, 24/48/60 s; handheld 4 s). The ISO ceiling is fixed at 3200.
 //
 //  Stability: Auto (gyro RMS over the last second < stillGyroRMSThreshold => tripod-style plan),
 //  Tripod (forced) or Handheld (forced).
@@ -132,6 +132,8 @@ struct NightPlanRecord: Codable, Equatable {
     var isoCeilingSetting: Double?
     /// True when the photon-starved escalation raised the ceiling above `isoCeilingNormal`.
     var isoEscalated: Bool?
+    /// Tripod length budget in seconds in force (24/48/60); nil in older manifests.
+    var tripodBudgetSeconds: Double?
 }
 
 /// Tripod / handheld choice for the night plan.
@@ -139,6 +141,20 @@ enum StabilityMode: String, CaseIterable, Codable {
     case auto, tripod, handheld
     var label: String {
         switch self { case .auto: return "Auto"; case .tripod: return "Tripod"; case .handheld: return "Handheld" }
+    }
+}
+
+/// Total exposure budget for tripod night bursts (each frame is already at the device's 1 s max
+/// shutter, so more total time can only come from more frames).
+enum TripodLength: Int, CaseIterable, Codable {
+    case standard = 24, long = 48, extraLong = 60
+    var budgetSeconds: Double { Double(rawValue) }
+    var label: String {
+        switch self {
+        case .standard: return "Standard 24 s"
+        case .long: return "Long 48 s"
+        case .extraLong: return "Extra long 60 s"
+        }
     }
 }
 
@@ -164,9 +180,15 @@ struct NightExposurePlanner {
     /// Measured: 0.006 on a solid surface (gyro noise floor ~0.002-0.006); 0.045 handheld. 0.01 sits
     /// above the resting floor with margin and far below any hand tremor.
     static let stillGyroRMSThreshold = 0.01
-    /// Upper bound on night-plan long frames (merge streams mmap'd frames, so memory is not the limit;
-    /// disk/time are). A 24 s tripod budget at 1 s frames needs 24.
+    /// Upper bound on handheld night-plan long frames (merge streams mmap'd frames, so memory is not
+    /// the limit; disk/time are). Tripod bursts use `frameCap(tripod:tripodLength:)` instead.
     static let nightMaxFrames = 30
+    /// Tripod frame cap: 1.25 x the budget (24 s -> 30, 48 s -> 60, 60 s -> 75), headroom for
+    /// shutters a little under 1 s. Each frame is ~48 MB on disk (.cfa + DNG).
+    static let tripodFrameCapFactor = 1.25
+    static func frameCap(tripod: Bool, tripodLength: TripodLength) -> Int {
+        tripod ? Int((tripodLength.budgetSeconds * tripodFrameCapFactor).rounded(.up)) : nightMaxFrames
+    }
     /// Handheld blur budget in pixels for one frame, and the shutter range it maps into.
     static let blurBudgetPixels = 4.0
     static let defaultHandheldShutter = 0.1
@@ -174,16 +196,18 @@ struct NightExposurePlanner {
     /// 35 mm-equivalent focal length of the main camera (24 mm) and the sensor width in pixels.
     static let focalLength35mm = 24.0
     static let sensorWidthPixels = 4032.0
-    /// Tripod total exposure: 8 s at E = 400 ISO-s, +4 s per stop darker, within 8...24 s.
+    /// Tripod total exposure: 8 s at E = 400 ISO-s, +4 s per stop darker (scaled by budget / 24 s for the
+    /// longer Tripod lengths), within 8 s...the Tripod length budget (24 s Standard).
     static let tripodTotalBase = 8.0
     static let tripodTotalPerStop = 4.0
-    static let tripodTotalRange = 8.0...24.0
+    static let tripodTotalMin = 8.0
+    static let standardTripodBudget = 24.0
     static let referenceExposure = 400.0
     /// Handheld total exposure: a quarter of the tripod budget, within 1.5...4 s.
     static let handheldTotalRange = 1.5...4.0
     static let minFrames = 4
     /// Budget used when the deficit is unknown (AE pinned, no usable preview).
-    static var tripodMaxBudget: Double { tripodTotalRange.upperBound }
+    static func tripodMaxBudget(_ length: TripodLength = .standard) -> Double { length.budgetSeconds }
     static var handheldMaxBudget: Double { handheldTotalRange.upperBound }
     /// Short highlight frames: -3 EV via shutter at the same ISO.
     static let shortFrameEV = -3.0
@@ -210,6 +234,8 @@ struct NightExposurePlanner {
         /// User's frame-count setting, used as the maximum number of long frames.
         var maxFrames: Int
         var protectHighlights: Bool
+        /// Tripod total-exposure budget (applies when the plan is tripod-style).
+        var tripodLength: TripodLength = .standard
         /// Max ISO setting: ceiling used when photon-starved (0 or below = device max). Normal ceiling stays 3200.
         var isoCeilingSetting: Double = NightExposurePlanner.isoCeilingNormal
     }
@@ -283,11 +309,14 @@ struct NightExposurePlanner {
     }
 
     /// Total exposure time the burst should gather (seconds), darker scenes get more.
-    static func totalExposureTarget(exposure: Double, tripod: Bool, unknownDeficit: Bool = false) -> Double {
-        if unknownDeficit { return tripod ? tripodMaxBudget : handheldMaxBudget }
+    static func totalExposureTarget(exposure: Double, tripod: Bool, unknownDeficit: Bool = false,
+                                    tripodLength: TripodLength = .standard) -> Double {
+        if unknownDeficit { return tripod ? tripodMaxBudget(tripodLength) : handheldMaxBudget }
         let stops = log2(max(exposure, 1e-6) / referenceExposure)
-        let tripodTotal = min(max(tripodTotalBase + tripodTotalPerStop * stops, tripodTotalRange.lowerBound),
-                              tripodTotalRange.upperBound)
+        // Handheld is always derived from the Standard 24 s curve so it never changes with Tripod length.
+        let scale = tripod ? tripodLength.budgetSeconds / standardTripodBudget : 1
+        let upper = tripod ? tripodLength.budgetSeconds : standardTripodBudget
+        let tripodTotal = min(max(tripodTotalBase + tripodTotalPerStop * scale * stops, tripodTotalMin), upper)
         if tripod { return tripodTotal }
         return min(max(tripodTotal / 4, handheldTotalRange.lowerBound), handheldTotalRange.upperBound)
     }
@@ -326,8 +355,9 @@ struct NightExposurePlanner {
         // Photon-starved: the normal ceiling cannot reach the target, so the budget goes to its maximum
         // first and, when the Max ISO setting allows, the ISO ceiling is raised toward it.
         let starved = deficit > 0.05
-        var total = totalExposureTarget(exposure: exposure, tripod: tripod, unknownDeficit: target.unknownDeficit)
-        if starved { total = max(total, tripod ? tripodMaxBudget : handheldMaxBudget) }
+        var total = totalExposureTarget(exposure: exposure, tripod: tripod, unknownDeficit: target.unknownDeficit,
+                                        tripodLength: input.tripodLength)
+        if starved { total = max(total, tripod ? tripodMaxBudget(input.tripodLength) : handheldMaxBudget) }
         var escalated = false
         if starved, settingCeiling > normalCeiling {
             ceiling = settingCeiling
@@ -387,7 +417,8 @@ struct NightExposurePlanner {
             wantedFrames: wanted,
             isoCeiling: ceiling,
             isoCeilingSetting: input.isoCeilingSetting,
-            isoEscalated: escalated)
+            isoEscalated: escalated,
+            tripodBudgetSeconds: input.tripodLength.budgetSeconds)
         return Plan(iso: iso, shutter: shutter, longFrames: longFrames, shortFrames: shortFrames,
                     shortISO: shortISO, shortShutter: shortShutter, record: record)
     }
@@ -426,7 +457,9 @@ struct NightExposurePlanner {
         if let w = r.wantedFrames, w > plan.longFrames {
             s += ". Frame limit \(r.maxFrames) reached (\(w) wanted)"
         } else if plan.longFrames > 16 {
-            s += ". Night plan uses up to \(nightMaxFrames) frames"
+            let cap = r.tripod ? frameCap(tripod: true, tripodLength: TripodLength(rawValue: Int(r.tripodBudgetSeconds ?? standardTripodBudget)) ?? .standard)
+                              : nightMaxFrames
+            s += ". Night plan uses up to \(cap) frames"
         }
         if let c = r.isoCeiling {
             s += String(format: ". ISO ceiling %.0f%@", c, r.isoEscalated == true ? " (photon-starved)" : "")

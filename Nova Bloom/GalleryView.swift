@@ -77,6 +77,11 @@ struct GalleryView: View {
     }
 }
 
+struct BurstStorageInfo {
+    var bytes: Int64
+    var rawFramesPresent: Bool
+}
+
 struct BurstRow: View {
     @ObservedObject var session: BurstSession
 
@@ -128,6 +133,8 @@ struct BurstDetailView: View {
     @State private var exportErrorMessage: String?
     @State private var showingProcessingSettings = false
     @State private var savedMessage: String?
+    @State private var storage = BurstStorageInfo(bytes: 0, rawFramesPresent: true)
+    @State private var confirmingRawDelete = false
     @StateObject private var processingController: BurstProcessingController
     @EnvironmentObject private var queue: ProcessingQueue
 
@@ -166,6 +173,20 @@ struct BurstDetailView: View {
         return try? JSONDecoder().decode([ExposurePlanEntry].self, from: data)
     }
 
+    private func refreshStorage() {
+        guard let id = session.id else { return }
+        let paths = photos.compactMap { $0.fileURL }
+        let dir = FrameStore.burstDirectory(id: id)
+        storage = BurstStorageInfo(bytes: BurstStorage.recursiveSize(of: dir),
+                                   rawFramesPresent: paths.contains { FileManager.default.fileExists(atPath: FrameStore.resolve($0).path) })
+    }
+
+    private func deleteRawFrames() {
+        guard let id = session.id else { return }
+        BurstStorage.deleteRawFrames(in: FrameStore.burstDirectory(id: id))
+        refreshStorage()
+    }
+
     private var processedOutputs: [ProcessedOutput] {
         let set = (session.processedOutputs as? Set<ProcessedOutput>) ?? []
         return set.sorted { ($0.createdAt ?? .distantPast) > ($1.createdAt ?? .distantPast) }
@@ -201,6 +222,11 @@ struct BurstDetailView: View {
                     } label: {
                         Label("Cancel Processing", systemImage: "xmark.circle")
                     }
+                } else if !storage.rawFramesPresent {
+                    Label("Raw frames were deleted to free space, so this burst can't be processed again.",
+                          systemImage: "externaldrive.badge.minus")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                 } else {
                     Button {
                         queue.enqueue(burst: session, settings: processingController.settings)
@@ -211,6 +237,23 @@ struct BurstDetailView: View {
 
                 Button("Processing Settings") {
                     showingProcessingSettings = true
+                }
+            }
+
+            Section(header: Text("Storage"),
+                    footer: Text("Deleting the raw frames frees most of the space. Processed images, the merged DNG, the manifest and the per-frame notes stay; the burst can't be reprocessed afterwards.")
+                        .font(.caption)) {
+                let activeJob = session.id.flatMap { queue.job(forBurst: $0) }
+                Text("Size on disk: \(DiskBudget.format(storage.bytes))")
+                if storage.rawFramesPresent {
+                    Button(role: .destructive) {
+                        confirmingRawDelete = true
+                    } label: {
+                        Label("Delete raw frames", systemImage: "trash")
+                    }
+                    .disabled(activeJob.map { !$0.state.isFinished } ?? false)
+                } else {
+                    Text("Raw frames deleted").foregroundColor(.secondary)
                 }
             }
 
@@ -336,6 +379,14 @@ struct BurstDetailView: View {
             }
         }
         .navigationTitle("Burst Details")
+        .onAppear { refreshStorage() }
+        .onChange(of: queue.job(forBurst: session.id ?? UUID())?.state.isFinished) { _, _ in refreshStorage() }
+        .confirmationDialog("Delete the raw frames of this burst?", isPresented: $confirmingRawDelete, titleVisibility: .visible) {
+            Button("Delete raw frames", role: .destructive) { deleteRawFrames() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This frees \(DiskBudget.format(storage.bytes)) at most and can't be undone. The burst can't be reprocessed afterwards.")
+        }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 if isPreparingExport {

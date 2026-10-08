@@ -405,7 +405,45 @@ kernel void rd_ll_apply(texture2d<float, access::read> img [[texture(0)]],
     float dark = 1 - rd_ll_keep(snr, p.keep.z, p.keep.w);
     float cs = 1 + s * dark * (p.mix.w - 1);
     float dY = q.x - p.misc.x;
-    float c1 = (C1 + s * (t1 - C1 - dark * (p.chromaOff.x + p.chromaOff.z * dY))) * g * cs;
-    float c2 = (C2 + s * (t2 - C2 - dark * (p.chromaOff.y + p.chromaOff.w * dY))) * g * cs;
+    float bsnr = max(q.x - p.mix.y, 0.0) / (sig * p.misc.w);
+    float cf = 1 - s * (1 - rd_ll_keep(bsnr, p.misc.y, p.misc.z));
+    float c1 = (C1 + s * (t1 - C1 - dark * (p.chromaOff.x + p.chromaOff.z * dY))) * g * cs * cf;
+    float c2 = (C2 + s * (t2 - C2 - dark * (p.chromaOff.y + p.chromaOff.w * dY))) * g * cs * cf;
     outTex.write(float4(Yn + c1, Yn - 0.5 * (c1 + c2), Yn + c2, v.w * g * max(1 - s * (1 - aY), 0.05)), gid);
+}
+
+// MARK: coarse chroma noise (see ChromaNoise.swift)
+
+kernel void rd_cn_apply(texture2d<float, access::read> img [[texture(0)]],
+                        texture2d<float, access::read> corr [[texture(1)]],
+                        texture2d<float, access::write> outTex [[texture(2)]],
+                        constant RDLowLightParams& p [[buffer(0)]],
+                        uint2 gid [[thread_position_in_grid]]) {
+    int w = p.dims.x, h = p.dims.y, lw = p.dims.z, lh = p.dims.w;
+    int x = int(gid.x), y = int(gid.y);
+    if (x >= w || y >= h) return;
+    float gy = (float(y) + 0.5) / 8.0 - 0.5, gx = (float(x) + 0.5) / 8.0 - 0.5;
+    int y0 = int(floor(gy)), x0 = int(floor(gx));
+    float fy = gy - float(y0), fx = gx - float(x0);
+    float4 v = img.read(gid);
+    float Y = rd_luma(v.xyz);
+    float sig = v.w;
+    float a1 = 0, a2 = 0, ws = 0, b1 = 0, b2 = 0, bw = 0, yb = 0;
+    for (int t = 0; t < 4; t++) {
+        int xo = t & 1, yo = t >> 1;
+        int xq = clamp(x0 + xo, 0, lw - 1), yq = clamp(y0 + yo, 0, lh - 1);
+        float4 q = corr.read(uint2(xq, yq));
+        float wb = (xo == 1 ? fx : 1 - fx) * (yo == 1 ? fy : 1 - fy);
+        float tol = 3 * sig + 0.1 * abs(q.x) + 1e-9;
+        float dy = Y - q.x;
+        float wgt = wb * exp(-dy * dy / (2 * tol * tol));
+        a1 += wgt * q.y; a2 += wgt * q.z; ws += wgt;
+        b1 += wb * q.y; b2 += wb * q.z; bw += wb; yb += wb * q.w;
+    }
+    float n1, n2;
+    if (ws > 1e-4 * bw) { n1 = a1 / ws; n2 = a2 / ws; } else { n1 = b1 / bw; n2 = b2 / bw; }
+    float tk = clamp(((yb / bw / max(sig, 1e-12) - p.mix.y) - p.keep.x) / (p.keep.y - p.keep.x), 0.0, 1.0);
+    float fade = 1 - p.mix.x * (1 - tk * tk * (3 - 2 * tk));
+    float c1 = (v.x - Y - n1) * fade, c2 = (v.z - Y - n2) * fade;
+    outTex.write(float4(Y + c1, Y - 0.5 * (c1 + c2), Y + c2, v.w), gid);
 }

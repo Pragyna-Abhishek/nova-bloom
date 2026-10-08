@@ -180,6 +180,73 @@ final class NightExposurePlannerTests: XCTestCase {
         XCTAssertEqual(free.longFrames, 19)
     }
 
+    func tripodInput(_ length: TripodLength, maxFrames: Int, stability: StabilityMode = .tripod,
+                     gyro: Double? = nil, preview: PreviewLumaStats? = nil) -> NightExposurePlanner.Input {
+        var i = input(iso: 12096, shutter: 1.0 / 15, preview: preview, gyro: gyro, maxFrames: maxFrames, stability: stability)
+        i.tripodLength = length
+        return i
+    }
+
+    func testTripodLengthBudgets() throws {
+        let cases: [(TripodLength, Int)] = [(.standard, 24), (.long, 48), (.extraLong, 60)]
+        for (length, frames) in cases {
+            // AE pinned with no usable preview: full budget, 1 s frames at ISO 3200.
+            let cap = NightExposurePlanner.frameCap(tripod: true, tripodLength: length)
+            let plan = try XCTUnwrap(NightExposurePlanner.plan(tripodInput(length, maxFrames: cap)))
+            XCTAssertEqual(plan.record.source, "ae-floor-max-budget")
+            XCTAssertEqual(plan.shutter, 1.0, accuracy: 1e-9)
+            XCTAssertEqual(plan.iso, 3200, accuracy: 1e-9)
+            XCTAssertEqual(plan.longFrames, frames)
+            XCTAssertEqual(plan.record.totalExposureTargetSeconds, Double(frames), accuracy: 1e-9)
+            XCTAssertEqual(plan.record.tripodBudgetSeconds, Double(frames))
+            // Photon-starved preview also takes the maximum budget.
+            let starved = try XCTUnwrap(NightExposurePlanner.plan(tripodInput(length, maxFrames: cap,
+                                                                              preview: stats(mean: 0.005, p99: 0.05))))
+            XCTAssertEqual(starved.longFrames, frames)
+        }
+        XCTAssertEqual(NightExposurePlanner.frameCap(tripod: true, tripodLength: .standard), 30)
+        XCTAssertEqual(NightExposurePlanner.frameCap(tripod: true, tripodLength: .long), 60)
+        XCTAssertEqual(NightExposurePlanner.frameCap(tripod: true, tripodLength: .extraLong), 75)
+        XCTAssertEqual(NightExposurePlanner.frameCap(tripod: false, tripodLength: .extraLong), 30)
+    }
+
+    func testTripodLengthScalesSceneBudgetAndAutoStillUsesIt() throws {
+        // Moderately dark scene: the longer budgets scale up, never exceed their cap, and are not below Standard.
+        for e in [400.0, 1600.0, 3200.0, 100_000.0] {
+            let std = NightExposurePlanner.totalExposureTarget(exposure: e, tripod: true, tripodLength: .standard)
+            let long = NightExposurePlanner.totalExposureTarget(exposure: e, tripod: true, tripodLength: .long)
+            let xl = NightExposurePlanner.totalExposureTarget(exposure: e, tripod: true, tripodLength: .extraLong)
+            XCTAssertGreaterThanOrEqual(long, std)
+            XCTAssertGreaterThanOrEqual(xl, long)
+            XCTAssertLessThanOrEqual(long, 48)
+            XCTAssertLessThanOrEqual(xl, 60)
+        }
+        XCTAssertEqual(NightExposurePlanner.totalExposureTarget(exposure: 400, tripod: true, tripodLength: .extraLong), 8, accuracy: 1e-9)
+        XCTAssertEqual(NightExposurePlanner.totalExposureTarget(exposure: 100_000, tripod: true, tripodLength: .long), 48, accuracy: 1e-9)
+        // Auto + still gyro uses the tripod length; Auto + shaky does not.
+        let still = try XCTUnwrap(NightExposurePlanner.plan(tripodInput(.long, maxFrames: 60, stability: .auto, gyro: 0.006)))
+        XCTAssertTrue(still.record.tripod)
+        XCTAssertEqual(still.longFrames, 48)
+        let shaky = try XCTUnwrap(NightExposurePlanner.plan(tripodInput(.long, maxFrames: 30, stability: .auto, gyro: 0.045)))
+        XCTAssertFalse(shaky.record.tripod)
+        XCTAssertLessThanOrEqual(shaky.longFrames, 30)
+    }
+
+    func testHandheldIgnoresTripodLength() throws {
+        for length in TripodLength.allCases {
+            var i = input(iso: 12096, shutter: 1.0 / 15, preview: nil, tripod: false, gyro: 0.045, maxFrames: 30)
+            i.tripodLength = length
+            let plan = try XCTUnwrap(NightExposurePlanner.plan(i))
+            XCTAssertFalse(plan.record.tripod)
+            XCTAssertEqual(plan.record.totalExposureTargetSeconds, 4, accuracy: 1e-9)
+            XCTAssertEqual(plan.longFrames, 30) // 4 s / (1/30 s) = 120 wanted, capped at the handheld 30
+        }
+        for e in [100.0, 1600.0, 100_000.0] {
+            let std = NightExposurePlanner.totalExposureTarget(exposure: e, tripod: false, tripodLength: .standard)
+            XCTAssertEqual(NightExposurePlanner.totalExposureTarget(exposure: e, tripod: false, tripodLength: .extraLong), std, accuracy: 1e-9)
+        }
+    }
+
     func testHandheldShutterCapFromGyro() throws {
         XCTAssertEqual(NightExposurePlanner.handheldShutterCap(gyroRMS: nil), 0.1, accuracy: 1e-9)
         // f = 4032 * 24 / 36 = 2688 px; 4 px / (0.02 rad/s * 2688) = 0.0744 s.

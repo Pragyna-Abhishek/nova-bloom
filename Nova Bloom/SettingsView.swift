@@ -10,19 +10,26 @@ import SwiftUI
 struct SettingsView: View {
     @ObservedObject var manager: CameraManager
     @Environment(\.presentationMode) var presentationMode
+    @AppStorage(BurstStorage.deleteRawAfterProcessingKey) private var deleteRawAfterProcessing = true
+    @State private var storageSummary: String?
 
     var body: some View {
         NavigationView {
             Form {
                 Section(header: Text("Burst"),
-                        footer: Text("Default capture is a fixed-exposure Bayer RAW burst. With auto night exposure the shutter, ISO and frame count come from metering (still or tripod: up to the device's longest shutter and 8–24 s total; handheld: shutter capped by hand shake; Auto uses the gyro to tell) and Frames is the minimum cap, the night plan may use up to 30; otherwise every frame uses the Anchor shutter/ISO (or the Manual Exposure values if locked). Focus and white balance are locked for the burst.")) {
+                        footer: Text("Default capture is a fixed-exposure Bayer RAW burst. With auto night exposure the shutter, ISO and frame count come from metering (still or tripod: up to the device's longest shutter and 8 s up to the Tripod length (24, 48 or 60 s) in total; handheld: shutter capped by hand shake; Auto uses the gyro to tell) and Frames is the minimum cap, the night plan may use up to 30 frames handheld, 30/60/75 on a tripod (Standard/Long/Extra long, about 50 MB per frame); otherwise every frame uses the Anchor shutter/ISO (or the Manual Exposure values if locked). Focus and white balance are locked for the burst.")) {
                     Stepper(value: $manager.burstCount, in: 1...100) {
-                        Text(nightPlanActive ? "Frames: \(manager.burstCount) (night plan up to \(max(manager.burstCount, NightExposurePlanner.nightMaxFrames)))" : "Frames: \(manager.burstCount)")
+                        Text(nightPlanActive ? "Frames: \(manager.burstCount) (night plan up to \(max(manager.burstCount, manager.nightPlanFrameCap)))" : "Frames: \(manager.burstCount)")
                     }
                     Picker("Stability", selection: $manager.stabilityMode) {
                         ForEach(StabilityMode.allCases, id: \.self) { Text($0.label).tag($0) }
                     }
                     .pickerStyle(.segmented)
+                    if manager.stabilityMode != .handheld {
+                        Picker("Tripod length", selection: $manager.tripodLength) {
+                            ForEach(TripodLength.allCases, id: \.self) { Text($0.label).tag($0) }
+                        }
+                    }
                     Toggle("Auto night exposure", isOn: $manager.autoNightPlan)
                     if nightPlanActive {
                         Toggle("Protect highlights", isOn: $manager.protectHighlights)
@@ -189,6 +196,15 @@ struct SettingsView: View {
                     }
                 }
 
+                Section(header: Text("Storage"),
+                        footer: Text("A frame takes about \(DiskBudget.format(DiskBudget.bytesPerFrameEstimate)) (DNG plus its dropped low bits). With this on, a successfully processed burst loses its raw frames and keeps the merged DNG, the photo and the capture notes; it can't be reprocessed. A burst that would leave under \(DiskBudget.format(DiskBudget.reserveBytes)) free is shortened or refused.")) {
+                    Toggle("Free space after processing: delete raw frames, keep the merged DNG and photo",
+                           isOn: $deleteRawAfterProcessing)
+                    if let storageSummary {
+                        Text(storageSummary).font(.caption).foregroundColor(.secondary)
+                    }
+                }
+
                 Section {
                     Button("Close") { presentationMode.wrappedValue.dismiss() }
                 }
@@ -205,8 +221,12 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("Capture Settings")
-            .onAppear { manager.refreshNightPlan() }
+            .onAppear {
+                manager.refreshNightPlan()
+                refreshStorageSummary()
+            }
             .onChange(of: manager.stabilityMode) { _, _ in manager.refreshNightPlan() }
+            .onChange(of: manager.tripodLength) { _, _ in manager.refreshNightPlan() }
             .onChange(of: manager.maxISOSetting) { _, _ in manager.refreshNightPlan() }
             .onChange(of: manager.protectHighlights) { _, _ in manager.refreshNightPlan() }
             .onChange(of: manager.burstCount) { _, _ in manager.refreshNightPlan() }
@@ -224,6 +244,16 @@ struct SettingsView: View {
 }
 
 private extension SettingsView {
+    func refreshStorageSummary() {
+        DispatchQueue.global(qos: .utility).async {
+            let captures = BurstStorage.recursiveSize(of: FrameStore.capturesRoot)
+            let processed = BurstStorage.recursiveSize(of: FrameStore.documents.appendingPathComponent("processed"))
+            let free = DiskBudget.availableBytes().map { DiskBudget.format($0) } ?? "unknown"
+            let text = "Bursts \(DiskBudget.format(captures)), processed images \(DiskBudget.format(processed)), \(free) free"
+            DispatchQueue.main.async { storageSummary = text }
+        }
+    }
+
     var nightPlanActive: Bool {
         manager.autoNightPlan && !manager.useCustomPlan && !manager.manualISOEnabled && !manager.manualShutterEnabled
     }

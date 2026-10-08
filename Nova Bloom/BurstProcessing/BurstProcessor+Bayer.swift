@@ -11,7 +11,7 @@ import CoreImage
 import CoreData
 
 extension BurstProcessor {
-    /// Loads sidecars next to the frames. Frames without a sidecar or .cfa file are skipped.
+    /// Loads sidecars next to the frames. Frames without a sidecar or raw plane (.cfa, or .lsb + DNG) are skipped.
     static func loadBayerFrames(from samples: [FrameSample]) -> [BayerBurstFrame] {
         BayerPipeline.loadFrames(samples: samples.map { ($0.index, $0.url) })
     }
@@ -48,6 +48,7 @@ extension BurstProcessor {
                 row.notes = output.notes
                 try context.save()
             }
+            freeRawFrames(samples: samples, stack: stack, mergedDNG: output.mergedDNG, settings: settings)
             progress?(.message("Completed", stage: .completed))
             let shown = stack.previewURL ?? stack.toneMappedURL
             let ci = shown.flatMap { CIImage(contentsOf: $0, options: [.applyOrientationProperty: true]) } ?? CIImage.empty()
@@ -65,6 +66,17 @@ extension BurstProcessor {
         let ci = CIImage(cgImage: half.cgImage).oriented(forExifOrientation: orientation)
         return BurstProcessingResult(previewURL: half.previewURL, linearOutputURL: half.linearURL,
                                      toneMappedURL: half.toneMappedURL, renderedCIImage: ci, settings: settings)
+    }
+
+    /// "Free space after processing": once the rendered image (and the merged DNG, when requested) are
+    /// on disk and recorded, deletes the burst's per-frame raw files (.dng/.lsb/.cfa). Kept: merged DNG,
+    /// HEIC/TIFF/JPEG outputs, manifest.json, frame_NNN.json, motion.json, scene.json.
+    private func freeRawFrames(samples: [FrameSample], stack: FullResRenderOutput, mergedDNG: URL?,
+                               settings: ProcessingSettings) {
+        guard BurstStorage.deleteRawAfterProcessing, let dir = samples.first?.url.deletingLastPathComponent() else { return }
+        guard BurstStorage.outputsConfirmed([stack.previewURL, stack.toneMappedURL]),
+              !settings.writeMergedDNG || BurstStorage.outputsConfirmed([mergedDNG]) else { return }
+        BurstStorage.deleteRawFrames(in: dir, frameBases: Set(samples.map { $0.url.deletingPathExtension().lastPathComponent }))
     }
 
     static func processedDirectory() throws -> URL {

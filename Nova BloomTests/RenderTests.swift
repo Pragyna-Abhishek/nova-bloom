@@ -319,6 +319,51 @@ final class RenderTests: XCTestCase {
         XCTAssertEqual(dark.neutral[0], asShot[0], accuracy: 1e-12)
     }
 
+    func testWhiteBalanceCoolingIsLimitedAndNeedsEnoughValidBlocks() {
+        let w = 512, h = 384
+        let asShot = [0.486, 1.0, 0.390]
+        func scene(tint r: Float, _ b: Float) -> QuadImage {
+            quad(w, h, rgb: { x, y in
+                let l = 0.05 + 0.2 * Float((x / 32 + y / 32) % 5) / 4
+                return (Float(asShot[0]) * r * l, l, Float(asShot[2]) * b * l)
+            })
+        }
+        // A scene that reads cooler than as-shot (R x0.6, B x1.5): the neutral may move at most ~4% that way.
+        let cool = RenderAnalysis.whiteBalance(scene(tint: 0.6, 1.5), offsets: [0, 0, 0], asShot: asShot)
+        XCTAssertGreaterThanOrEqual(cool.neutral[0] / asShot[0], 1 / 1.04 - 1e-6)
+        XCTAssertLessThanOrEqual(cool.neutral[2] / asShot[2], 1.04 + 1e-6)
+        XCTAssertLessThan(cool.neutral[0], asShot[0], "it still moves in the estimated direction")
+        // Only a small patch of valid blocks (a lamp): the estimate is nearly ignored, however strong its tint.
+        let lamp = RenderAnalysis.whiteBalance(quad(w, h, rgb: { x, y in
+            x < 64 && y < 64 ? (Float(asShot[0]) * 1.6 * 0.2, 0.2, Float(asShot[2]) * 0.45 * 0.2) : (0.0001, 0.0002, 0.0001)
+        }), offsets: [0, 0, 0], asShot: asShot)
+        XCTAssertLessThan(lamp.validFraction, RenderAnalysis.fullValidFraction)
+        XCTAssertLessThan(lamp.neutral[0] / asShot[0], 1.03)
+    }
+
+    func testWhiteBalanceRemovesMagentaTintOfTheBrightSurfaceButNotWarmth() {
+        let w = 512, h = 384
+        let asShot = [0.486, 1.0, 0.390]
+        func scene(_ r: Float, _ b: Float) -> QuadImage {
+            quad(w, h, rgb: { x, y in
+                let l = 0.05 + 0.2 * Float((x / 32 + y / 32) % 5) / 4
+                return (Float(asShot[0]) * r * l, l, Float(asShot[2]) * b * l)
+            })
+        }
+        // A wall that is 25% above green in both R and B (lavender): both neutrals move up (gains down).
+        let magenta = RenderAnalysis.whiteBalance(scene(1.25, 1.25), offsets: [0, 0, 0], asShot: asShot)
+        print("[render] WB magenta: raw \(magenta.rawLogDelta), applied \(magenta.logCorrection)")
+        XCTAssertGreaterThan(magenta.neutral[0] / asShot[0], 1.08)
+        XCTAssertGreaterThan(magenta.neutral[2] / asShot[2], 1.08)
+        XCTAssertLessThanOrEqual(magenta.neutral[0] / asShot[0], 1.15 + 1e-6)
+        // A golden wall (R above, B below as-shot): no tint correction, so B's neutral never goes up.
+        let golden = RenderAnalysis.whiteBalance(scene(1.3, 0.7), offsets: [0, 0, 0], asShot: asShot)
+        XCTAssertLessThanOrEqual(golden.neutral[2], asShot[2] * (1 + 1e-6))
+        // A green-excess wall is left alone by the tint term.
+        let greenish = RenderAnalysis.whiteBalance(scene(0.8, 0.8), offsets: [0, 0, 0], asShot: asShot)
+        XCTAssertLessThanOrEqual(greenish.neutral[0] / asShot[0], 1.0 + 1e-6)
+    }
+
     func testAutoExposureLiftsDarkSceneAndNeverDarkens() {
         let dark = quad(256, 192, rgb: { _, _ in (0.002, 0.005, 0.002) })
         let m = DNGColor.cameraToP3(neutral: [0.486, 1, 0.39], cm1: [], cm2: []).matrix

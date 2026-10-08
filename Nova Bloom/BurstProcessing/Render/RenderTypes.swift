@@ -53,6 +53,8 @@ enum RenderConstants {
     static let chromaBlock = 4
     /// Block size of the tone-planning luminance grid.
     static let toneBlock = 8
+    /// Black-point floor in multiples of the merged image's luma sigma (times the chroma-noise strength).
+    static let blackFloorSigmas: Float = 0
 }
 
 /// Everything the per-pixel stages need, derived once from the merged mosaic by `RenderAnalysis`.
@@ -77,6 +79,10 @@ struct RenderPlan {
     /// low-light strength 0...1 derived from it (`LowLight.strength`). 0 = normal scene, stage skipped.
     var snr: Double = 1000
     var lowLight: Float = 0
+    /// Coarse chroma-noise strength 0...1 from the same SNR (`ChromaNoise.strength`).
+    var chromaNoise: Float = 0
+    /// Median 2x2-cell luma sigma of the merged image in exposed units (after the exposure gain).
+    var noiseSigma: Double = 0
 
     /// Plan with identity colour handling (tests of individual stages).
     static func identity(width: Int, height: Int, pattern: String) -> RenderPlan {
@@ -108,6 +114,10 @@ struct RenderParams {
     /// Low-light stage strength (0 = off; from the image's SNR, see LowLight) and the user's exposure compensation (stops).
     var lowLight: Float = 0
     var exposureEV: Float = 0
+    /// Coarse chroma-noise stage strength (0 = off; see ChromaNoise).
+    var chromaNoise: Float = 0
+    /// Noise floor in exposed linear units; the tone black point is at least this (0 = off, see TonePlanner.blackPoint).
+    var blackFloor: Float = 0
 
     init() {}
     init(settings: ProcessingSettings) {

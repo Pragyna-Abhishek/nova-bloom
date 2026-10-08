@@ -147,7 +147,8 @@ struct NoiseCalibration: Codable, Equatable {
         for frame in manifest.frames {
             guard let name = frame.pixelBuffer.cfaFile,
                   let w = frame.pixelBuffer.width, let h = frame.pixelBuffer.height,
-                  let cfa = try? Data(contentsOf: dir.appendingPathComponent(name)),
+                  let cfa = try? RawFrameCodec.loadPlane(rawURL: dir.appendingPathComponent(name),
+                                                        dngURL: dir.appendingPathComponent(frame.dngFile ?? name)),
                   let result = analyzeDark(cfa: cfa, width: w, height: h,
                                            activeWidth: activeWidth(frame.dng, bufferWidth: w)) else { continue }
             width = w; height = h; pattern = frame.pixelBuffer.cfaPattern

@@ -52,6 +52,14 @@ struct ContentView: View {
 
                     Spacer()
 
+                    if cameraManager.isBursting, let warning = cameraManager.exposureWarning {
+                        Text(warning)
+                            .font(.caption)
+                            .foregroundColor(.orange)
+                            .padding(6)
+                            .background(Color.black.opacity(0.5))
+                            .cornerRadius(6)
+                    }
                     if cameraManager.isBursting {
                         Text(cameraManager.burstProgress)
                             .font(.subheadline.monospacedDigit())
@@ -93,6 +101,10 @@ struct ContentView: View {
                 GalleryView()
                     .environment(\.managedObjectContext, cameraManager.currentContext)
             }
+            .alert("Not enough storage", isPresented: Binding(get: { cameraManager.storageAlert != nil },
+                                                               set: { if !$0 { cameraManager.storageAlert = nil } }),
+                   actions: { Button("OK", role: .cancel) {} },
+                   message: { Text(cameraManager.storageAlert ?? "") })
             .navigationBarHidden(true)
         }
     }

@@ -29,7 +29,7 @@ enum BlackLevelEstimator {
         for frame in sampled {
             let fi = frame.info
             guard fi.bufferWidth == bw, fi.activeWidth == w, fi.activeHeight == h,
-                  let data = try? Data(contentsOf: frame.cfaURL, options: .mappedIfSafe),
+                  let data = try? frame.loadCFA(),
                   data.count >= fi.bufferWidth * fi.bufferHeight * 2 else { continue }
             used += 1
             data.withUnsafeBytes { raw in

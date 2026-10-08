@@ -66,7 +66,7 @@ settings.saveToPhotos = false
 
 try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
 let frames = BayerPipeline.loadFrames(directory: burstDir)
-guard !frames.isEmpty else { fail("no Bayer frames (frame_NNN.json + .cfa) in \(burstDir.path)") }
+guard !frames.isEmpty else { fail("no Bayer frames (frame_NNN.json + .cfa or .lsb/.dng) in \(burstDir.path)") }
 if MetalContext.shared == nil {
     FileHandle.standardError.write("warning: no Metal library (set NOVA_METALLIB); using CPU paths\n".data(using: .utf8)!)
 }

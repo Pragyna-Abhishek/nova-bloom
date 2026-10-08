@@ -14,12 +14,20 @@ import Foundation
 /// relative to the reference, or nil for identity.
 typealias BayerAlignmentProvider = (Int, BayerFrameInfo) async -> AlignmentField?
 
-/// A frame that has a .cfa plane and a usable sidecar.
+/// A frame that has a raw Bayer plane (legacy `.cfa`, or DNG + `.lsb` residual, see `RawFrameCodec`)
+/// and a usable sidecar.
 struct BayerBurstFrame {
     let index: Int
     let info: BayerFrameInfo
+    /// The raw-plane file named by the sidecar (`.cfa` or `.lsb`).
     let cfaURL: URL
     let dngURL: URL
+
+    /// The full buffer plane (`bufferWidth x bufferHeight` UInt16 words). A legacy `.cfa` is memory
+    /// mapped, an `.lsb` frame is decoded from its DNG (about 20 ms on a Mac, 25 MB heap).
+    func loadCFA() throws -> Data {
+        try RawFrameCodec.loadPlane(rawURL: cfaURL, dngURL: dngURL)
+    }
 }
 
 struct BayerPipelineOutput {
@@ -48,7 +56,7 @@ enum BayerPipeline {
         return loadFrames(samples: samples)
     }
 
-    /// `samples`: (sequence index, DNG url); the sidecar and .cfa live next to the DNG.
+    /// `samples`: (sequence index, DNG url); the sidecar and the raw-plane file live next to the DNG.
     static func loadFrames(samples: [(Int, URL)]) -> [BayerBurstFrame] {
         let decoder = JSONDecoder()
         var frames: [BayerBurstFrame] = []
@@ -60,7 +68,7 @@ enum BayerPipeline {
                   let info = BayerFrameInfo.make(from: record),
                   let cfaName = record.pixelBuffer.cfaFile else { continue }
             let cfaURL = dir.appendingPathComponent(cfaName)
-            guard FileManager.default.fileExists(atPath: cfaURL.path) else { continue }
+            guard RawFrameCodec.isAvailable(rawURL: cfaURL, dngURL: url) else { continue }
             frames.append(BayerBurstFrame(index: index, info: info, cfaURL: cfaURL, dngURL: url))
         }
         return frames
@@ -94,7 +102,7 @@ enum BayerPipeline {
             progress?(.message("Selecting reference frame", stage: .aligning(0)))
             var pyramids: [LumaPyramid] = []
             for frame in frames.prefix(3) {
-                guard let data = try? Data(contentsOf: frame.cfaURL, options: .mappedIfSafe),
+                guard let data = try? frame.loadCFA(),
                       let pyramid = LumaPyramid.make(cfaData: data, info: frame.info) else { continue }
                 pyramids.append(pyramid)
             }
@@ -152,7 +160,7 @@ enum BayerPipeline {
         // The reference is decoded first and stays resident: it merges at identity and is the
         // yardstick of the outlier test for every other frame.
         progress?(.message("Stacking reference frame", stage: .fusing(0)))
-        let referenceCFA = try Data(contentsOf: reference.cfaURL, options: .mappedIfSafe)
+        let referenceCFA = try reference.loadCFA()
         try await profiler.measureAsync(.fuse) {
             try await stacker.setReference(cfa: referenceCFA, info: reference.info)
         }
@@ -189,7 +197,7 @@ enum BayerPipeline {
             progress?(.message("Stacking frame \(done + 2) of \(frames.count)",
                                stage: .fusing(Double(done + 1) / Double(frames.count))))
 
-            let cfa = try Data(contentsOf: frame.cfaURL, options: .mappedIfSafe)
+            let cfa = try frame.loadCFA()
             var field: AlignmentField?
             if let alignmentProvider {
                 field = try await profiler.measureAsync(.align) { await alignmentProvider(n, frame.info) }

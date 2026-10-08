@@ -28,6 +28,15 @@ struct WhiteBalanceEstimate {
 }
 
 enum RenderAnalysis {
+    /// Fraction of 8x8-pixel blocks that must pass the validity test for the white-balance estimate to count
+    /// at all / fully (smoothstep).
+    static let minValidFraction: Double = 0.01
+    static let fullValidFraction: Double = 0.10
+    /// Magenta-tint correction from the brightest `tintBrightFraction` of valid blocks: strength and cap (log).
+    static let tintBrightFraction = 0.25
+    static let tintStrength = 0.7
+    static let tintMaxLogGain = log(1.15)
+
     // MARK: Quad image
 
     static func quad(samples: [Float], variance: [Float], width: Int, height: Int, pattern: String) -> QuadImage? {
@@ -160,7 +169,8 @@ enum RenderAnalysis {
     /// (default ln 1.15 = 15%), so a dominant sodium/LED colour or a big coloured wall can move the
     /// result at most 15% from what the camera measured: warm light stays warm.
     static func whiteBalance(_ q: QuadImage, offsets: [Double], asShot: [Double],
-                             strength: Double = 0.5, maxLogGain: Double = log(1.15)) -> WhiteBalanceEstimate {
+                             strength: Double = 0.5, maxLogGain: Double = log(1.15),
+                             maxCoolLogGain: Double = log(1.04)) -> WhiteBalanceEstimate {
         let have = asShot.count >= 3 && asShot.allSatisfy { $0 > 1e-6 }
         let n0 = have ? [asShot[0] / asShot[1], 1, asShot[2] / asShot[1]] : [1.0, 1.0, 1.0]
         let off = offsets.map { Float($0) }
@@ -203,9 +213,37 @@ enum RenderAnalysis {
             // (estR was the gray-world ratio; the product above averages it with the edge ratio in log space.)
         }
         let dR = log(max(estR, 1e-6) / n0[0]), dB = log(max(estB, 1e-6) / n0[2])
-        func limit(_ d: Double) -> Double { min(max(strength * d, -maxLogGain), maxLogGain) }
-        let cR = have ? limit(dR) : min(max(dR, -log(2.0)), log(2.0))
-        let cB = have ? limit(dB) : min(max(dB, -log(2.0)), log(2.0))
+        // Confidence: a handful of valid blocks (a lamp, a highlight) says little about the illuminant.
+        let confidence = Double(LowLight.smoothstep(minValidFraction, fullValidFraction, validFraction))
+        // Asymmetric: the nudge may move the neutral toward a *warmer* illuminant (R up, B down) by up to
+        // `maxLogGain`, but toward a cooler one (R down, B up) only by `maxCoolLogGain`. Gray world reads a
+        // warm-lit wall as "too red" and cools it; combined with the colour-matrix change at the new
+        // temperature that came out as a lavender wall.
+        func limit(_ d: Double, warmSign: Double) -> Double {
+            let v = strength * confidence * d
+            let cool = -warmSign * maxCoolLogGain, warm = warmSign * maxLogGain
+            return min(max(v, min(cool, warm)), max(cool, warm))
+        }
+        var cR = have ? limit(dR, warmSign: 1) : min(max(dR, -log(2.0)), log(2.0))
+        var cB = have ? limit(dB, warmSign: -1) : min(max(dB, -log(2.0)), log(2.0))
+        // Magenta tint: the brightest valid blocks (the dominant lit surface) are read against the as-shot
+        // neutral. If R and B are both in excess of green (a magenta/lavender wall: green-deficient AWB), pull
+        // both neutrals up (gains down) along the tint axis, which the temperature clamps above do not cover.
+        // Green-excess is left alone (no change), and warm/golden scenes (B below as-shot) give no tint.
+        var tint = 0.0
+        if have {
+            let lum = (0..<n).map { valid[$0] ? Double(rr[$0]) / n0[0] + 2 * Double(gg[$0]) + Double(bb[$0]) / n0[2] : -1 }
+            let sortedLum = lum.filter { $0 >= 0 }.sorted()
+            let cut = sortedLum[Int(Double(sortedLum.count - 1) * (1 - tintBrightFraction))]
+            var tr = 0.0, tg = 0.0, tb = 0.0
+            for i in 0..<n where valid[i] && lum[i] >= cut { tr += Double(rr[i]); tg += Double(gg[i]); tb += Double(bb[i]) }
+            if tg > 1e-12, tr > 0, tb > 0 {
+                let m = 0.5 * (log(tr / tg / n0[0]) + log(tb / tg / n0[2]))
+                tint = min(max(tintStrength * confidence * m, 0), tintMaxLogGain)
+            }
+        }
+        cR += tint; cB += tint
+        if have { cR = min(cR, maxLogGain); cB = min(cB, maxLogGain) }   // temperature + tint together stay within the 15% budget
         return WhiteBalanceEstimate(neutral: [n0[0] * exp(cR), 1, n0[2] * exp(cB)],
                                     logCorrection: [cR, cB], rawLogDelta: [dR, dB], validFraction: validFraction)
     }
@@ -213,10 +251,13 @@ enum RenderAnalysis {
     // MARK: Exposure
 
     /// Automatic exposure gain: brings the median of the P3 luminance to `midTarget` but never pushes
-    /// the 99.9th percentile above `clipTarget` (the roll-off compresses it), capped at `maxGain`.
+    /// the 99.9th percentile above `clipTarget` (the roll-off compresses it). Above `softGain` the gain only
+    /// grows with the square root of what the median asks for, up to `maxGain`: very dark stacks get
+    /// brighter than before (the old hard cap was 512) without being pulled up to a daylight median that
+    /// would mostly show noise.
     static func autoExposure(_ q: QuadImage, offsets: [Double], neutral: [Double], matrix: Mat3,
                              midTarget: Double = 0.06, clipTarget: Double = 3.0,
-                             maxGain: Double = 512) -> Double {
+                             softGain: Double = 512, maxGain: Double = 1024) -> Double {
         let count = q.width * q.height
         let step = max(1, count / 300_000)
         let m = matrix.m
@@ -237,7 +278,9 @@ enum RenderAnalysis {
         let hi = Double(lum[min(lum.count - 1, Int(Double(lum.count - 1) * 0.999))])
         let gMid = midTarget / max(median, 1e-6)
         let gClip = clipTarget / max(hi, 1e-6)
-        return min(max(min(gMid, gClip), 1), maxGain)
+        var g = max(min(gMid, gClip), 1)
+        if g > softGain { g = softGain * (g / softGain).squareRoot() }
+        return min(g, maxGain)
     }
 
     // MARK: Plan
@@ -252,9 +295,13 @@ enum RenderAnalysis {
         plan.pos = SIMD4(Int32(idx[0]), Int32(idx[1]), Int32(idx[2]), Int32(idx[3]))
 
         let off = darkOffsets(q, neutral: asShotNeutral)
-        let wb = whiteBalance(q, offsets: off, asShot: asShotNeutral)
+        let wbStrength = ProcessInfo.processInfo.environment["NOVA_WB_STRENGTH"].flatMap(Double.init) ?? 0.5   // debug
+        let wb = whiteBalance(q, offsets: off, asShot: asShotNeutral, strength: wbStrength)
+        if ProcessInfo.processInfo.environment["NOVA_DEBUG"] != nil {
+            print(String(format: "wb: raw log delta R %.3f B %.3f, applied R %.3f B %.3f, valid %.2f", wb.rawLogDelta[0], wb.rawLogDelta[1], wb.logCorrection[0], wb.logCorrection[1], wb.validFraction))
+        }
         let color = DNGColor.cameraToP3(neutral: wb.neutral, cm1: colorMatrix1, cm2: colorMatrix2)
-        let snr = LowLight.snr(q, offsets: off, neutral: wb.neutral, matrix: color.matrix.m)
+        let (snr, sigma) = LowLight.snrAndSigma(q, offsets: off, neutral: wb.neutral, matrix: color.matrix.m)
         let low = LowLight.strength(snr: snr)
         let auto = autoExposure(q, offsets: off, neutral: wb.neutral, matrix: color.matrix)
         let gain = auto * pow(2, settings.toneMapExposure)
@@ -266,12 +313,20 @@ enum RenderAnalysis {
         let keep = DNGColor.illuminantRetention(kelvin: color.temperature, amount: settings.warmth)
         let warm = Mat3(m: [keep[0], 0, 0, 0, keep[1], 0, 0, 0, keep[2]]) * color.matrix
         plan.camToP3 = warm.m.map { Float($0) }
+        if ProcessInfo.processInfo.environment["NOVA_DEBUG"] != nil {
+            let cm = color.matrix.m, wm = warm.m
+            print(String(format: "colour: T %.0f K, matrix white (R,G,B) %.3f %.3f %.3f; retention keep %.3f %.3f %.3f; final white %.3f %.3f %.3f",
+                         color.temperature, cm[0] + cm[1] + cm[2], cm[3] + cm[4] + cm[5], cm[6] + cm[7] + cm[8], keep[0], keep[1], keep[2],
+                         wm[0] + wm[1] + wm[2], wm[3] + wm[4] + wm[5], wm[6] + wm[7] + wm[8]))
+        }
         plan.neutral = wb.neutral
         plan.temperature = color.temperature
         plan.autoExposureGain = auto
         plan.snr = snr
         plan.lowLight = low
+        plan.chromaNoise = ChromaNoise.strength(snr: snr)
         plan.exposureGain = gain
+        plan.noiseSigma = sigma * gain
         return plan
     }
 }

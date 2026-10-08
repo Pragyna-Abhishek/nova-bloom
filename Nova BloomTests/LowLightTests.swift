@@ -151,6 +151,37 @@ final class LowLightTests: XCTestCase {
         XCTAssertGreaterThan(out.data[(64 * w + 140) * 4 + 3], 0.9 * img.data[(64 * w + 140) * 4 + 3])
     }
 
+    func testDarkStackKeepsBlacksDarkAndLitColourWarm() {
+        // Left half: dark (negative luma, no colour). Right half: warm lit (luma 0.5, R-Y 0.15, B-Y -0.1). sigma 0.5.
+        let w = 256, h = 192
+        var rng = RNG(state: 4)
+        var img = RGBAImage(width: w, height: h)
+        for y in 0..<h { for x in 0..<w {
+            let i = (y * w + x) * 4, lit = x >= w / 2
+            let Y = (lit ? Float(0.5) : -0.05) + 0.5 * rng.gaussian()
+            let c1: Float = lit ? 0.15 : 0, c2: Float = lit ? -0.1 : 0
+            img.data[i] = Y + c1; img.data[i + 2] = Y + c2; img.data[i + 1] = Y - 0.5 * (c1 + c2); img.data[i + 3] = 0.5
+        } }
+        let (raw, lw, lh) = LowLightCPU.blockDown(img)
+        let a = LowLightCPU.analyse(low: raw, lw: lw, lh: lh, strength: 1)
+        XCTAssertEqual(a.pedestal, 0, "the pedestal is never negative: it would haze the blacks and desaturate the lit areas")
+        let out = LowLightCPU.run(img, strength: 1)
+        func region(_ im: RGBAImage, _ x0: Int, _ x1: Int) -> (y: Double, c1: Double, c2: Double) {
+            var y = 0.0, c1 = 0.0, c2 = 0.0, n = 0.0
+            for yy in 8..<(h - 8) { for x in x0..<x1 {
+                let i = (yy * w + x) * 4
+                let Y = DenoiseCPU.luma(im.data[i], im.data[i + 1], im.data[i + 2])
+                y += Double(Y); c1 += Double(im.data[i] - Y); c2 += Double(im.data[i + 2] - Y); n += 1
+            } }
+            return (y / n, c1 / n, c2 / n)
+        }
+        let dark = region(out, 16, 112), lit = region(out, 144, 240)
+        XCTAssertLessThan(dark.y, 0.0, "blacks are not lifted")
+        XCTAssertEqual(dark.c1, 0, accuracy: 0.02)
+        XCTAssertEqual(lit.c1, 0.15, accuracy: 0.015, "the lamp colour survives")
+        XCTAssertEqual(lit.c2, -0.1, accuracy: 0.015)
+    }
+
     // MARK: Metal parity
 
     func testMetalMatchesCPUWithLowLightEnabled() async throws {
