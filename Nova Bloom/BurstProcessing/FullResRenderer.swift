@@ -93,6 +93,7 @@ enum FullResRenderer {
         // The low-light stage already shrinks chroma hard; the coarse chroma stage covers the gap above it.
         // Scaled by the user's chroma-denoise setting (full at the default 0.8).
         params.chromaNoise = plan.chromaNoise * (1 - params.lowLight) * min(params.chromaStrength / 0.8, 1)
+        params.applyLowKey(plan.lowKey)
         params.blackFloor = Float(plan.noiseSigma) * plan.chromaNoise * RenderConstants.blackFloorSigmas
         return (plan, params)
     }
@@ -102,13 +103,7 @@ enum FullResRenderer {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let output = try OutputWriter.writeAll(images, settings: settings, orientation: orientation,
                                                directory: directory, label: label)
-        if settings.saveToPhotos, let url = output.toneMappedURL {
-            // Fire and forget: the permission prompt must not block rendering; failures are logged.
-            Task.detached {
-                do { try await PhotoLibrarySaver.save(url: url) }
-                catch { NSLog("Save to Photos failed: \(error.localizedDescription)") }
-            }
-        }
+        // Saving to Photos is the app's job (BurstProcessor+Bayer, `PhotosExport`), not the renderer's.
         return output
     }
 }
@@ -125,7 +120,7 @@ enum RenderPipelineCPU {
         let low = TonePlanner.lowLuma(denoised, matrix: plan.camToP3)
         let gain = TonePlanner.gainMap(low: low, params: params)
         var params = params
-        params.blackPoint = TonePlanner.blackPoint(low: low, floor: params.blackFloor)
+        params.blackPoint = TonePlanner.blackPoint(low: low, floor: params.blackFloor, lowKey: params.lowKey)
         let tone = PixelBuffer16(width: plan.width, height: plan.height)
         let lin = PixelBuffer16(width: plan.width, height: plan.height)
         TonePlanner.apply(denoised, matrix: plan.camToP3, gainMap: gain, params: params, tone: tone, linear: lin)

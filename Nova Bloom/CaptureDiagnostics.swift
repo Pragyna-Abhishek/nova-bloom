@@ -56,6 +56,71 @@ struct CaptureFrameRecord: Codable {
     var errorDescription: String?
 }
 
+/// Lifecycle of a burst folder, written to `manifest.json` (`BurstManifest.status`).
+/// The manifest exists from the start of the burst: `capturing` while frames are still being taken and
+/// saved, `complete` once every planned (or early-ended) frame is saved, `cancelled` after a user stop,
+/// `interrupted` for a burst whose app died mid-capture (set on the next launch).
+enum BurstStatus: String, Codable, CaseIterable {
+    case capturing, complete, cancelled, interrupted
+}
+
+/// Why a burst ended before its plan (`BurstManifest.endReason`).
+enum BurstEndReason {
+    static let user = "user"
+    static let motion = "motion"
+    static let thermal = "thermal"
+    static let stalled = "stalled"
+    static let storage = "storage"
+    /// Frame saves stopped making progress (a save hung); the burst was finalized with what was saved.
+    static let saveStalled = "save-stalled"
+}
+
+/// Per-burst bookkeeping of the background frame saves: the group the finalizer waits on, how many saves
+/// are queued or running, and when one last made progress. One instance per burst, so a save that hangs
+/// (or finishes very late) can never hold up, or write into, a later burst.
+final class SaveTracker: @unchecked Sendable {
+    let group = DispatchGroup()
+    private let lock = NSLock()
+    private var _pending = 0
+    private var _lastProgress = ProcessInfo.processInfo.systemUptime
+
+    var pending: Int { lock.lock(); defer { lock.unlock() }; return _pending }
+
+    /// A save was queued. Call exactly once per `end()`.
+    func begin() {
+        group.enter()
+        lock.lock()
+        if _pending == 0 { _lastProgress = ProcessInfo.processInfo.systemUptime }
+        _pending += 1
+        lock.unlock()
+    }
+
+    /// A save finished (successfully or not). Always call, on every path.
+    func end() {
+        lock.lock()
+        _pending -= 1
+        _lastProgress = ProcessInfo.processInfo.systemUptime
+        lock.unlock()
+        group.leave()
+    }
+
+    func secondsSinceProgress(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Double {
+        lock.lock(); defer { lock.unlock() }
+        return now - _lastProgress
+    }
+}
+
+/// When to stop waiting for frame saves: they are I/O and CPU work that normally finishes in seconds, so
+/// when none has finished for `stallLimit` seconds while some are outstanding, one is hung.
+enum SaveWatchdog {
+    static let stallLimit: TimeInterval = 120
+    static let checkInterval: TimeInterval = 5
+
+    static func isStalled(pending: Int, secondsSinceProgress: Double, limit: Double = stallLimit) -> Bool {
+        pending > 0 && secondsSinceProgress >= limit
+    }
+}
+
 struct BurstManifest: Codable {
     var schemaVersion = 1
     var burstID: UUID
@@ -84,6 +149,20 @@ struct BurstManifest: Codable {
     var proRAW: Bool?
     /// Number of short "protect highlights" frames appended at the end of the burst. Optional: added later.
     var shortFrames: Int?
+    /// `BurstStatus` raw value. Optional: absent in bursts written before the incremental manifest
+    /// (treat those as complete). A String so unknown future values still decode.
+    var status: String?
+    /// Why the burst ended before its plan (`BurstEndReason`); nil for a full run.
+    var endReason: String?
+    /// Last time the manifest was rewritten (after each saved frame).
+    var updatedAt: Date?
+    /// Frames the plan wanted before the free-space check shortened it, and the free bytes then.
+    var shortenedFromFrames: Int?
+    var freeBytesAtStart: Int64?
+    /// Frames whose files could not be fully written (disk full, I/O error).
+    var saveFailures: Int?
+
+    var burstStatus: BurstStatus? { status.flatMap(BurstStatus.init(rawValue:)) }
 }
 
 struct ActiveFormatInfo: Codable {
@@ -239,12 +318,18 @@ enum CaptureDiagnostics {
         return isoOK && shutterOK
     }
 
-    static func writeJSON<T: Encodable>(_ value: T, to url: URL) {
+    /// Atomic (temp file + rename) JSON write; returns false when encoding or writing failed (disk full).
+    @discardableResult
+    static func writeJSON<T: Encodable>(_ value: T, to url: URL) -> Bool {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
-        if let data = try? encoder.encode(value) {
-            try? data.write(to: url, options: .atomic)
+        guard let data = try? encoder.encode(value) else { return false }
+        do {
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch {
+            return false
         }
     }
 }

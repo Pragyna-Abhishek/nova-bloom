@@ -11,16 +11,29 @@ struct SettingsView: View {
     @ObservedObject var manager: CameraManager
     @Environment(\.presentationMode) var presentationMode
     @AppStorage(BurstStorage.deleteRawAfterProcessingKey) private var deleteRawAfterProcessing = true
+    @AppStorage(CameraPreferences.autoProcessKey) private var autoProcess = true
+    @AppStorage(CameraPreferences.saveToPhotosKey) private var saveToPhotos = true
     @State private var storageSummary: String?
 
     var body: some View {
         NavigationView {
             Form {
+                Section(header: Text("Photos"),
+                        footer: Text("Like a camera: after the burst is saved it is stacked in the background and the finished photo is added to your Photos library. Turn off Process automatically to stack bursts yourself from the Photos list. Diagnostics and calibration bursts are never processed automatically.")) {
+                    Toggle("Process automatically", isOn: $autoProcess)
+                    Toggle("Save to Photos", isOn: $saveToPhotos)
+                        .onChange(of: saveToPhotos) { _, on in if on { PhotosExport.requestAuthorizationIfNeeded() } }
+                }
+
                 Section(header: Text("Burst"),
                         footer: Text("Default capture is a fixed-exposure Bayer RAW burst. With auto night exposure the shutter, ISO and frame count come from metering (still or tripod: up to the device's longest shutter and 8 s up to the Tripod length (24, 48 or 60 s) in total; handheld: shutter capped by hand shake; Auto uses the gyro to tell) and Frames is the minimum cap, the night plan may use up to 30 frames handheld, 30/60/75 on a tripod (Standard/Long/Extra long, about 50 MB per frame); otherwise every frame uses the Anchor shutter/ISO (or the Manual Exposure values if locked). Focus and white balance are locked for the burst.")) {
                     Stepper(value: $manager.burstCount, in: 1...100) {
                         Text(nightPlanActive ? "Frames: \(manager.burstCount) (night plan up to \(max(manager.burstCount, manager.nightPlanFrameCap)))" : "Frames: \(manager.burstCount)")
                     }
+                    Picker("Start delay", selection: $manager.startDelay) {
+                        ForEach(StartDelay.allCases, id: \.self) { Text($0.label).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
                     Picker("Stability", selection: $manager.stabilityMode) {
                         ForEach(StabilityMode.allCases, id: \.self) { Text($0.label).tag($0) }
                     }

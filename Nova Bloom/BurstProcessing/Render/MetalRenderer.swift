@@ -177,10 +177,19 @@ final class MetalRenderer {
         // Experimental learned denoiser: replaces the strong classic stages (which then run lighter).
         // Any failure other than "GPU not permitted" keeps the classic denoiser on the untouched demosaic output.
         var rp = rp
-        if rp.mlDenoise, let ml = LearnedDenoiser.make(context: ctx) {
+        if rp.mlMix > 0.001, let ml = LearnedDenoiser.make(context: ctx) {
             do {
-                work = try await ml.denoise(work)
-                rp = LearnedDenoiser.classicParams(after: rp)
+                let denoised = try await ml.denoise(work)
+                let t = min(rp.mlMix, 1)
+                if t < 0.999 {
+                    let mixed = try tex(w, h, .rgba16Float)
+                    let mp = RDDenoiseParams(chroma: .zero, luma: .zero, scale: SIMD4(0, 0, t, 0), dims: SIMD4(Int32(w), Int32(h), 0, 0))
+                    try await pass("rd_mix", width: w, height: h, textures: [work, denoised, mixed], params: mp)
+                    work = mixed
+                } else {
+                    work = denoised
+                }
+                rp = LearnedDenoiser.classicParams(after: rp, mix: t)
             } catch {
                 if AppActivity.isGPUNotPermitted(error) || error is CancellationError { throw error }
                 NSLog("Learned denoiser failed, using the classic denoiser: \(error.localizedDescription)")
@@ -240,7 +249,7 @@ final class MetalRenderer {
             lowTex.getBytes($0.baseAddress!, bytesPerRow: tw * 4, from: MTLRegionMake2D(0, 0, tw, th), mipmapLevel: 0)
         }
         let gain = TonePlanner.gainMap(low: low, params: rp)
-        tp.curve.w = TonePlanner.blackPoint(low: low, floor: rp.blackFloor)
+        tp.curve.w = TonePlanner.blackPoint(low: low, floor: rp.blackFloor, lowKey: rp.lowKey)
         if ProcessInfo.processInfo.environment["NOVA_DEBUG"] != nil {
             print(String(format: "black point %.6f (floor %.6f) low-res luma p0.2 %.6f p50 %.6f", tp.curve.w, rp.blackFloor, LowLightCPU.percentile(low.data, 0.002), LowLightCPU.percentile(low.data, 0.5)))
         }

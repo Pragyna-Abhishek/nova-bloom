@@ -109,6 +109,101 @@ enum FrameStore {
         return updated
     }
 
+    // MARK: - Bursts being captured
+
+    private static let activeLock = NSLock()
+    private static var activeBursts: Set<UUID> = []
+
+    /// Marks a burst as capturing/saving (from `prepareBurstSession` until its save group has drained).
+    /// Processing waits on it and launch-time recovery skips it.
+    static func beginCapturing(burstID: UUID) {
+        activeLock.lock(); activeBursts.insert(burstID); activeLock.unlock()
+    }
+
+    static func endCapturing(burstID: UUID) {
+        activeLock.lock(); activeBursts.remove(burstID); activeLock.unlock()
+    }
+
+    static func isCapturing(burstID: UUID) -> Bool {
+        activeLock.lock(); defer { activeLock.unlock() }
+        return activeBursts.contains(burstID)
+    }
+
+    static func isCapturing(burstDirectory dir: URL) -> Bool {
+        UUID(uuidString: dir.lastPathComponent).map(isCapturing(burstID:)) ?? false
+    }
+
+    /// Suspends until the burst's capture and all frame writes are done (polls; at most `timeout`).
+    static func waitUntilSaved(burstID: UUID, timeout: TimeInterval = 600) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while isCapturing(burstID: burstID), Date() < deadline {
+            try Task.checkCancellation()
+            try await Task.sleep(nanoseconds: 300_000_000)
+        }
+    }
+
+    // MARK: - Recovery
+
+    /// Reads `manifest.json` of a burst folder, nil when absent or unreadable.
+    static func readManifest(in dir: URL) -> BurstManifest? {
+        guard let data = try? Data(contentsOf: dir.appendingPathComponent("manifest.json")) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try? decoder.decode(BurstManifest.self, from: data)
+    }
+
+    /// Number of frames with a sidecar (the commit marker) in a burst folder.
+    static func sidecarCount(in dir: URL) -> Int {
+        ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? [])
+            .filter { BurstStorage.frameBase(of: $0) != nil && $0.hasSuffix(".json") }.count
+    }
+
+    /// Cleans one burst folder that is not being captured: a manifest still saying `capturing` becomes
+    /// `interrupted` (with the frames that really have sidecars), raw files without a sidecar are deleted,
+    /// and leftover raw files of a burst whose raw frames were removed are deleted. Returns what was done.
+    @discardableResult
+    static func recoverBurstFolder(_ dir: URL) -> (interrupted: Bool, freedBytes: Int64) {
+        var interrupted = false
+        if var m = readManifest(in: dir), m.burstStatus == .capturing {
+            m.status = BurstStatus.interrupted.rawValue
+            m.updatedAt = Date()
+            let saved = Set((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? [])
+            m.frames = m.frames.filter { saved.contains(FrameStore.frameBaseName(index: $0.index) + ".json") }
+            CaptureDiagnostics.writeJSON(m, to: dir.appendingPathComponent("manifest.json"))
+            interrupted = true
+        }
+        var freed = BurstStorage.deleteOrphanRawFiles(in: dir)
+        if BurstStorage.rawFramesRemoved(in: dir) {
+            for url in BurstStorage.rawFrameFiles(in: dir) {
+                let size = ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.int64Value ?? 0
+                if (try? FileManager.default.removeItem(at: url)) != nil { freed += size }
+            }
+        }
+        return (interrupted, freed)
+    }
+
+    /// Launch/gallery-time recovery over every burst folder except those being captured. Interrupted
+    /// bursts also get `BurstSession.totalFrames` corrected to the frames that really exist.
+    static func recoverBursts(in context: NSManagedObjectContext) {
+        let fm = FileManager.default
+        let dirs = ((try? fm.contentsOfDirectory(at: capturesRoot, includingPropertiesForKeys: nil)) ?? [])
+            .filter { UUID(uuidString: $0.lastPathComponent) != nil }
+        for dir in dirs {
+            guard let id = UUID(uuidString: dir.lastPathComponent), !isCapturing(burstID: id) else { continue }
+            let result = recoverBurstFolder(dir)
+            guard result.interrupted else { continue }
+            let count = sidecarCount(in: dir)
+            context.performAndWait {
+                let request = NSFetchRequest<BurstSession>(entityName: "BurstSession")
+                request.predicate = NSPredicate(format: "id == %@", id as CVarArg)
+                if let burst = (try? context.fetch(request))?.first {
+                    burst.totalFrames = Int32(count)
+                    try? context.save()
+                }
+            }
+        }
+    }
+
     // MARK: - Deletion
 
     /// Removes every file belonging to a burst (frames, sidecars, processed outputs).

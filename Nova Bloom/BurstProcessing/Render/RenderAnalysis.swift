@@ -36,6 +36,49 @@ enum RenderAnalysis {
     static let tintBrightFraction = 0.25
     static let tintStrength = 0.7
     static let tintMaxLogGain = log(1.15)
+    /// Green-excess counterpart of the tint term (R and B both below green relative to as-shot): cap (log).
+    static let greenTintMaxLogGain = log(1.12)
+    static let greenTintDeadZone = 0.03
+    /// Low-key look ramp (see `lowKey`): fully on below `lowKeyFull`, off above `lowKeyOff` (merged SNR).
+    static let lowKeyFull = 2.5
+    static let lowKeyOff = 6.0
+    /// Auto-exposure median target at low key = this fraction of the normal target (stock Night mode keeps
+    /// a wall at ~half our previous luma and the full frame at ~45%).
+    static let lowKeyMidScale = 0.8
+    /// A noise-only frame must never be brightened until the noise itself is bright: the exposed luma
+    /// sigma (per 2x2 cell) is capped at this (linear), fading in below SNR `noiseCapSNR`.
+    static let maxExposedNoiseSigma = 0.05
+    static let noiseCapSNR = 1.0
+    /// Bright-end SNR (`LowLight.peakSNR`) range over which the cap relaxes to `litNoiseSigma`.
+    static let peakLo = 0.5, peakHi = 2.5
+    static let litNoiseSigma = 0.15
+    /// Warmth retention at low key (stock keeps lamp colour a little more than our 0.5 default).
+    static let lowKeyWarmth = 0.58
+    /// Low-key green -> magenta bias (log gain on R and B), see `plan`.
+    static let lowKeyMagentaBias = 0.03
+
+    /// 0...1: how "night" the look should be, from the merged SNR. 0 for normal scenes (SNR above ~6).
+    static func lowKey(snr: Double) -> Float {
+        if ProcessInfo.processInfo.environment["NOVA_NO_LOWKEY"] != nil { return 0 }   // debug: A/B against the old look
+        return Float(1 - LowLight.smoothstep(lowKeyFull, lowKeyOff, snr))
+    }
+
+    /// Caps the exposure gain so the amplified noise (sigma per 2x2 cell x gain) stays under
+    /// `maxExposedNoiseSigma` when the scene is nearly photon-free (SNR below `noiseCapSNR`; blended in
+    /// up to 2x that). Gains below 1 are never produced here.
+    static func noiseCappedGain(_ gain: Double, sigma: Double, snr: Double, peakSNR: Double = 0) -> Double {
+        guard sigma > 0, ProcessInfo.processInfo.environment["NOVA_NO_LOWKEY"] == nil else { return gain }
+        let t = 1 - Double(LowLight.smoothstep(noiseCapSNR, 2 * noiseCapSNR, snr))   // 1 = hopeless
+        guard t > 0 else { return gain }
+        // A real lit subject (bright-end SNR well above noise) raises the allowed noise: the subject is worth
+        // showing and the colour-aware chroma fade handles the floor. Log-interpolated 0.05 -> litNoiseSigma.
+        let lit = Double(LowLight.smoothstep(peakLo, peakHi, peakSNR))
+        let allowed = maxExposedNoiseSigma * pow(litNoiseSigma / maxExposedNoiseSigma, lit)
+        let cap = max(allowed / sigma, 1)
+        // log-space blend between "uncapped" and "capped"
+        let capped = min(gain, cap)
+        return exp((1 - t) * log(gain) + t * log(max(capped, 1)))
+    }
 
     // MARK: Quad image
 
@@ -231,19 +274,36 @@ enum RenderAnalysis {
         // both neutrals up (gains down) along the tint axis, which the temperature clamps above do not cover.
         // Green-excess is left alone (no change), and warm/golden scenes (B below as-shot) give no tint.
         var tint = 0.0
+        var tintExcess = 0.0
         if have {
             let lum = (0..<n).map { valid[$0] ? Double(rr[$0]) / n0[0] + 2 * Double(gg[$0]) + Double(bb[$0]) / n0[2] : -1 }
             let sortedLum = lum.filter { $0 >= 0 }.sorted()
             let cut = sortedLum[Int(Double(sortedLum.count - 1) * (1 - tintBrightFraction))]
             var tr = 0.0, tg = 0.0, tb = 0.0
             for i in 0..<n where valid[i] && lum[i] >= cut { tr += Double(rr[i]); tg += Double(gg[i]); tb += Double(bb[i]) }
+            if ProcessInfo.processInfo.environment["NOVA_DEBUG"] != nil {
+                let idx = (0..<n).filter { valid[$0] }
+                let lr = idx.map { log(Double(rr[$0] / gg[$0]) / n0[0]) }.sorted(), lb = idx.map { log(Double(bb[$0] / gg[$0]) / n0[2]) }.sorted()
+                print(String(format: "wb dominant surface (median of valid blocks): log R/G %.3f, B/G %.3f vs as-shot", lr[lr.count / 2], lb[lb.count / 2]))
+            }
             if tg > 1e-12, tr > 0, tb > 0 {
                 let m = 0.5 * (log(tr / tg / n0[0]) + log(tb / tg / n0[2]))
-                tint = min(max(tintStrength * confidence * m, 0), tintMaxLogGain)
+                tintExcess = m
+                // Green excess (m < 0: both R and B below green relative to as-shot) is corrected only when R and B
+                // agree in sign, so a warm lamp (R up, B down) never reads as a green wall.
+                let both = (log(tr / tg / n0[0]) < 0 && log(tb / tg / n0[2]) < 0)
+                // 3% dead zone on the green side: scenes with a neutral wall (m ~ 0) stay bit-for-bit as before.
+                let mg = both ? min(m + greenTintDeadZone, 0) : 0
+                tint = min(max(tintStrength * confidence * (m > 0 ? m : mg), -greenTintMaxLogGain), tintMaxLogGain)
             }
         }
         cR += tint; cB += tint
-        if have { cR = min(cR, maxLogGain); cB = min(cB, maxLogGain) }   // temperature + tint together stay within the 15% budget
+        if have {
+            cR = min(max(cR, -maxLogGain), maxLogGain); cB = min(max(cB, -maxLogGain), maxLogGain)
+            if ProcessInfo.processInfo.environment["NOVA_DEBUG"] != nil {
+                print(String(format: "wb tint: bright-surface excess m %.3f -> tint %.3f", tintExcess, tint))
+            }
+        }   // temperature + tint together stay within the 15% budget
         return WhiteBalanceEstimate(neutral: [n0[0] * exp(cR), 1, n0[2] * exp(cB)],
                                     logCorrection: [cR, cB], rawLogDelta: [dR, dB], validFraction: validFraction)
     }
@@ -296,21 +356,32 @@ enum RenderAnalysis {
 
         let off = darkOffsets(q, neutral: asShotNeutral)
         let wbStrength = ProcessInfo.processInfo.environment["NOVA_WB_STRENGTH"].flatMap(Double.init) ?? 0.5   // debug
-        let wb = whiteBalance(q, offsets: off, asShot: asShotNeutral, strength: wbStrength)
+        var wb = whiteBalance(q, offsets: off, asShot: asShotNeutral, strength: wbStrength)
         if ProcessInfo.processInfo.environment["NOVA_DEBUG"] != nil {
             print(String(format: "wb: raw log delta R %.3f B %.3f, applied R %.3f B %.3f, valid %.2f", wb.rawLogDelta[0], wb.rawLogDelta[1], wb.logCorrection[0], wb.logCorrection[1], wb.validFraction))
         }
-        let color = DNGColor.cameraToP3(neutral: wb.neutral, cm1: colorMatrix1, cm2: colorMatrix2)
+        var color = DNGColor.cameraToP3(neutral: wb.neutral, cm1: colorMatrix1, cm2: colorMatrix2)
         let (snr, sigma) = LowLight.snrAndSigma(q, offsets: off, neutral: wb.neutral, matrix: color.matrix.m)
         let low = LowLight.strength(snr: snr)
-        let auto = autoExposure(q, offsets: off, neutral: wb.neutral, matrix: color.matrix)
+        let key = lowKey(snr: snr)
+        // Low key only: a small green -> magenta bias (R and B gains up together). Stock Night renders a warm-lit
+        // wall a touch magenta of neutral; our as-shot/gray-world balance leaves it olive (wall a* -3 vs -1.5).
+        let bias = (ProcessInfo.processInfo.environment["NOVA_LK_MAG"].flatMap(Double.init) ?? lowKeyMagentaBias) * Double(key)
+        if bias > 0 {
+            wb.neutral[0] *= exp(-bias); wb.neutral[2] *= exp(-bias)
+            color = DNGColor.cameraToP3(neutral: wb.neutral, cm1: colorMatrix1, cm2: colorMatrix2)
+        }
+        let auto0 = autoExposure(q, offsets: off, neutral: wb.neutral, matrix: color.matrix,
+                                 midTarget: 0.06 * (1 - (1 - lowKeyMidScale) * Double(key)))
+        let peak = LowLight.peakSNR(q, offsets: off, neutral: wb.neutral, matrix: color.matrix.m)
+        let auto = noiseCappedGain(auto0, sigma: sigma, snr: snr, peakSNR: peak)
         let gain = auto * pow(2, settings.toneMapExposure)
 
         plan.blackOffsets = off
         plan.offsets = SIMD4(Float(off[0]), Float(off[1]), Float(off[1]), Float(off[2]))
         plan.gains = SIMD4(Float(gain / wb.neutral[0]), Float(gain), Float(gain), Float(gain / wb.neutral[2]))
         // Keep part of the illuminant's colour (warm light stays warm), see `illuminantRetention`.
-        let keep = DNGColor.illuminantRetention(kelvin: color.temperature, amount: settings.warmth)
+        let keep = DNGColor.illuminantRetention(kelvin: color.temperature, amount: settings.warmth + Double(key) * max(lowKeyWarmth - settings.warmth, 0))
         let warm = Mat3(m: [keep[0], 0, 0, 0, keep[1], 0, 0, 0, keep[2]]) * color.matrix
         plan.camToP3 = warm.m.map { Float($0) }
         if ProcessInfo.processInfo.environment["NOVA_DEBUG"] != nil {
@@ -324,9 +395,13 @@ enum RenderAnalysis {
         plan.autoExposureGain = auto
         plan.snr = snr
         plan.lowLight = low
+        plan.lowKey = key
         plan.chromaNoise = ChromaNoise.strength(snr: snr)
         plan.exposureGain = gain
         plan.noiseSigma = sigma * gain
+        if ProcessInfo.processInfo.environment["NOVA_DEBUG"] != nil {
+            print(String(format: "exposure: peakSNR %.1f lowKey %.2f, auto %.1f (uncapped %.1f), sigma(raw) %.6f -> exposed noise sigma %.4f", peak, key, auto, auto0, sigma, sigma * gain))
+        }
         return plan
     }
 }

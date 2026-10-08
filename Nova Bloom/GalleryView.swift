@@ -36,7 +36,7 @@ struct GalleryView: View {
                 }
                 .onDelete(perform: deleteSessions)
             }
-            .navigationTitle("Bursts")
+            .navigationTitle("Photos")
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button { showingImporter = true } label: {
@@ -378,7 +378,7 @@ struct BurstDetailView: View {
                 Text("Frames")
             }
         }
-        .navigationTitle("Burst Details")
+        .navigationTitle("Photo Details")
         .onAppear { refreshStorage() }
         .onChange(of: queue.job(forBurst: session.id ?? UUID())?.state.isFinished) { _, _ in refreshStorage() }
         .confirmationDialog("Delete the raw frames of this burst?", isPresented: $confirmingRawDelete, titleVisibility: .visible) {

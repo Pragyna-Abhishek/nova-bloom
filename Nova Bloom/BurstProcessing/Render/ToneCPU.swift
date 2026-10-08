@@ -64,11 +64,20 @@ enum TonePlanner {
     /// luminance, so the darkest real regions render black instead of a residual-offset grey after the
     /// large exposure gain. Capped at 0.02 and at 30% of the median so scenes without true blacks
     /// are barely touched.
-    static func blackPoint(low: FloatPlane, floor: Float = 0) -> Float {
+    ///
+    /// Low key (`lowKey` 0...1, night scenes): the point moves to the 10th percentile with a 0.05 / 60%-of-median
+    /// cap, so a noisy dark foreground (table) goes to black like in a stock Night shot instead of staying a
+    /// brown field (full-frame p5 target 0).
+    static func blackPoint(low: FloatPlane, floor: Float = 0, lowKey k: Float = 0) -> Float {
         guard low.data.count >= 64 else { return 0 }
         let sorted = low.data.sorted()
-        let p = sorted[Int(Double(sorted.count - 1) * 0.002)]
+        let pct = 0.002 + 0.098 * Double(k)
+        let p = sorted[Int(Double(sorted.count - 1) * pct)]
         let median = sorted[sorted.count / 2]
+        if k > 0 {
+            let cap = 0.02 + 0.03 * k, frac = 0.3 + 0.3 * k, scale = 0.9 + 0.1 * k
+            return max(min(scale * p, cap, frac * median), floor, 0)
+        }
         // `floor` = noise floor of very dark stacks: pure noise (zero-mean) is rectified by the per-channel
         // clamps and would show as bright speckle in the blacks, so it maps to black. Not capped by the median.
         return max(min(0.9 * p, 0.02, 0.3 * median), floor, 0)
@@ -80,7 +89,7 @@ enum TonePlanner {
         var gain = FloatPlane(width: w, height: h, fill: 1)
         let maxEV = p.maxShadowLiftEV * p.shadowLift
         guard maxEV > 1e-4 else { return gain }
-        let bp = blackPoint(low: low, floor: p.blackFloor)
+        let bp = blackPoint(low: low, floor: p.blackFloor, lowKey: p.lowKey)
         let logL = low.data.map { log2(max($0 - bp, 1e-4)) }
         let R = 6
         let inv2s = 1 / Float(2 * 3 * 3), inv2r = 1 / Float(2 * 0.8 * 0.8)

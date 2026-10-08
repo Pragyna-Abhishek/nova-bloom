@@ -79,6 +79,13 @@ final class BurstProcessor {
                  settings: ProcessingSettings = .default,
                  alignmentProvider: BayerAlignmentProvider? = nil,
                  progress: ((BurstProcessingProgress) -> Void)? = nil) async throws -> BurstProcessingResult {
+        // A burst that is still capturing/saving has half-written frames and a growing frame list:
+        // wait for its save group to finish (FrameStore.activeBursts) before reading anything.
+        if let id = burst.id, FrameStore.isCapturing(burstID: id) {
+            progress?(.message("Waiting for the burst to finish saving", stage: .loading))
+            try await FrameStore.waitUntilSaved(burstID: id)
+            context.refreshAllObjects()
+        }
         progress?(.message("Loading frames", stage: .loading))
         let samples = try profiler.measure(.load) {
             try loadSamples(from: burst, settings: settings)

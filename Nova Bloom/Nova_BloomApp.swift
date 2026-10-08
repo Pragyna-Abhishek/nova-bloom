@@ -16,6 +16,8 @@ struct Nova_BloomApp: App {
 
     init() {
         FrameStore.migrateToRelativePaths(in: persistenceController.container.viewContext)
+        // Bursts whose app died mid-capture: mark interrupted, drop frame files that never got a sidecar.
+        FrameStore.recoverBursts(in: persistenceController.container.viewContext)
         _processingQueue = StateObject(wrappedValue: ProcessingQueue(context: PersistenceController.shared.container.viewContext))
     }
 

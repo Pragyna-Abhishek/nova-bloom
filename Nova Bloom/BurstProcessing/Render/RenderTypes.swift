@@ -83,6 +83,8 @@ struct RenderPlan {
     var chromaNoise: Float = 0
     /// Median 2x2-cell luma sigma of the merged image in exposed units (after the exposure gain).
     var noiseSigma: Double = 0
+    /// Night-look weight 0...1 (`RenderAnalysis.lowKey`): lower exposure, no shadow lift, real black point, calmer sharpening.
+    var lowKey: Float = 0
 
     /// Plan with identity colour handling (tests of individual stages).
     static func identity(width: Int, height: Int, pattern: String) -> RenderPlan {
@@ -111,6 +113,9 @@ struct RenderParams {
     var blackPoint: Float = 0
     /// Run the learned denoiser (LearnedDenoiser) before the classic stages, which then run lighter.
     var mlDenoise = false
+    /// 0...1 share of the learned denoiser mixed with the classic path (1 = `mlDenoise` on: ML alone, then light classic stages;
+    /// in between: ML blended with the unfiltered image, classic stages at an interpolated strength). See `applyLowKey`.
+    var mlMix: Float = 0
     /// Low-light stage strength (0 = off; from the image's SNR, see LowLight) and the user's exposure compensation (stops).
     var lowLight: Float = 0
     var exposureEV: Float = 0
@@ -118,8 +123,26 @@ struct RenderParams {
     var chromaNoise: Float = 0
     /// Noise floor in exposed linear units; the tone black point is at least this (0 = off, see TonePlanner.blackPoint).
     var blackFloor: Float = 0
+    /// Night-look weight 0...1 (`RenderPlan.lowKey`), see `applyLowKey`.
+    var lowKey: Float = 0
+    /// Learned-denoiser share at full low key when the user did not enable it (partial: full ML looks painterly on flat walls).
+    static let lowKeyMLMix: Float = 0.7
 
     init() {}
+
+    /// Low-key night look, blended in by `k` (0 = untouched, so bright scenes are bit-identical): no shadow lift,
+    /// harder S-curve, calmer sharpening (grain is not crunchy), stronger classic luma / chroma denoise and a
+    /// real black point (`TonePlanner.blackPoint`).
+    mutating func applyLowKey(_ k: Float) {
+        guard k > 0.001 else { return }
+        lowKey = k
+        shadowLift *= 1 - k
+        sContrast += (0.6 - sContrast) * k * (sContrast < 0.6 ? 1 : 0)
+        sharpness *= 1 - 0.5 * k
+        lumaStrength += (max(lumaStrength, 0.8) - lumaStrength) * k
+        chromaStrength += (max(chromaStrength, 1.0) - chromaStrength) * k
+        mlMix = max(mlMix, RenderParams.lowKeyMLMix * k)
+    }
     init(settings: ProcessingSettings) {
         chromaStrength = Float(min(max(settings.chromaDenoise, 0), 1))
         lumaStrength = Float(min(max(settings.lumaDenoise, 0), 1))
@@ -128,6 +151,7 @@ struct RenderParams {
         highlights = Float(min(max(settings.toneMapHighlights, 0), 0.8))
         sContrast = Float(0.6 * min(max(settings.contrast, 0), 1))
         mlDenoise = settings.mlDenoise
+        mlMix = settings.mlDenoise ? 1 : 0
         exposureEV = Float(settings.toneMapExposure)
     }
 }

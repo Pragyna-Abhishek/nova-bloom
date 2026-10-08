@@ -180,6 +180,25 @@ struct NightExposurePlanner {
     /// Measured: 0.006 on a solid surface (gyro noise floor ~0.002-0.006); 0.045 handheld. 0.01 sits
     /// above the resting floor with margin and far below any hand tremor.
     static let stillGyroRMSThreshold = 0.01
+    /// During a tripod-planned burst in Auto stability, gyro RMS above this counts as "picked up":
+    /// well above resting (0.006) and wind/tap vibration, below handheld (0.045).
+    static let burstMotionGyroRMS = 0.03
+    /// Consecutive per-frame checks above `burstMotionGyroRMS` that end the burst early.
+    static let burstMotionStrikes = 2
+
+    /// True when a frame-boundary gyro reading says the phone is being held although the burst was
+    /// planned as tripod. Only Auto stability reacts: explicit Tripod never stops, handheld plans
+    /// already use short shutters. No gyro data counts as not moving.
+    static func isMovingDuringTripodBurst(stability: StabilityMode, plannedTripod: Bool, gyroRMS: Double?) -> Bool {
+        guard stability == .auto, plannedTripod, let w = gyroRMS else { return false }
+        return w > burstMotionGyroRMS
+    }
+
+    /// Updates the running strike count with one reading and says whether the burst should end now.
+    static func motionStopDecision(strikes: Int, moving: Bool) -> (strikes: Int, stop: Bool) {
+        let next = moving ? strikes + 1 : 0
+        return (next, next >= burstMotionStrikes)
+    }
     /// Upper bound on handheld night-plan long frames (merge streams mmap'd frames, so memory is not
     /// the limit; disk/time are). Tripod bursts use `frameCap(tripod:tripodLength:)` instead.
     static let nightMaxFrames = 30

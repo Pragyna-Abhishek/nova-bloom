@@ -17,6 +17,15 @@ enum DiskBudget {
     static let reserveBytes: Int64 = 1_000_000_000
     /// A burst shorter than this is refused rather than shortened.
     static let minimumFrames = 3
+    /// Free bytes below which a running burst ends early (keeping its frames) instead of filling the
+    /// disk: processing needs ~100-200 MB for its outputs and Core Data/manifest writes must not fail.
+    static let stopBytesDuringBurst: Int64 = 400_000_000
+
+    /// Whether a burst in progress should stop for lack of space (unknown free space never stops it).
+    static func shouldStopBurst(available: Int64?, stopBelow: Int64 = stopBytesDuringBurst) -> Bool {
+        guard let available else { return false }
+        return available < stopBelow
+    }
 
     enum Decision: Equatable {
         /// Capture all `frames` planned frames.
@@ -102,6 +111,36 @@ enum BurstStorage {
         return names.filter { name in
             name.hasPrefix("frame_") && rawExtensions.contains((name as NSString).pathExtension.lowercased())
         }.sorted().map { directory.appendingPathComponent($0) }
+    }
+
+    /// Frame index prefix ("frame_003") of a file name, nil for other files.
+    static func frameBase(of name: String) -> String? {
+        guard name.hasPrefix("frame_") else { return nil }
+        let base = (name as NSString).deletingPathExtension
+        let digits = base.dropFirst(6)
+        return !digits.isEmpty && digits.allSatisfy(\.isNumber) ? base : nil
+    }
+
+    /// Raw frame files with no `frame_NNN.json` sidecar. The sidecar is written last, so such files
+    /// belong to a frame whose save never finished (app killed, disk full): they cannot be loaded.
+    static func orphanRawFiles(in directory: URL) -> [URL] {
+        let fm = FileManager.default
+        return rawFrameFiles(in: directory).filter {
+            guard let base = frameBase(of: $0.lastPathComponent) else { return false }
+            return !fm.fileExists(atPath: directory.appendingPathComponent(base + ".json").path)
+        }
+    }
+
+    /// Deletes orphan raw files; returns the number of bytes freed.
+    @discardableResult
+    static func deleteOrphanRawFiles(in directory: URL) -> Int64 {
+        let fm = FileManager.default
+        var freed: Int64 = 0
+        for url in orphanRawFiles(in: directory) {
+            let size = ((try? fm.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.int64Value ?? 0
+            if (try? fm.removeItem(at: url)) != nil { freed += size }
+        }
+        return freed
     }
 
     /// True once raw frames were deleted from this burst folder.

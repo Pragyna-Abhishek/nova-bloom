@@ -193,6 +193,19 @@ kernel void rd_chroma_apply(texture2d<float, access::read> img [[texture(0)]],
     outTex.write(float4(Y + c1u, Y - 0.5 * (c1u + c2u), Y + c2u, v.w), gid);
 }
 
+// MARK: learned-denoiser mix
+
+/// out = mix(a, b, t) on rgb, alpha (sigma) of a; t = p.mix.x. Blends the classic path with the learned denoiser.
+kernel void rd_mix(texture2d<float, access::read> a [[texture(0)]],
+                   texture2d<float, access::read> b [[texture(1)]],
+                   texture2d<float, access::write> outTex [[texture(2)]],
+                   constant RDDenoiseParams& p [[buffer(0)]],
+                   uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= a.get_width() || gid.y >= a.get_height()) return;
+    float4 va = a.read(gid), vb = b.read(gid);
+    outTex.write(float4(mix(va.xyz, vb.xyz, p.scale.z), va.w), gid);
+}
+
 // MARK: luma
 
 kernel void rd_extract_luma(texture2d<float, access::read> img [[texture(0)]],

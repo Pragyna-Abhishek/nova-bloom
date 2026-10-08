@@ -48,6 +48,8 @@ extension BurstProcessor {
                 row.notes = output.notes
                 try context.save()
             }
+            // The camera-like last step: the stacked photo goes to the Photos library (Settings > Save to Photos).
+            await PhotosExport.saveIfEnabled(url: stack.toneMappedURL)
             freeRawFrames(samples: samples, stack: stack, mergedDNG: output.mergedDNG, settings: settings)
             progress?(.message("Completed", stage: .completed))
             let shown = stack.previewURL ?? stack.toneMappedURL
@@ -69,14 +71,17 @@ extension BurstProcessor {
     }
 
     /// "Free space after processing": once the rendered image (and the merged DNG, when requested) are
-    /// on disk and recorded, deletes the burst's per-frame raw files (.dng/.lsb/.cfa). Kept: merged DNG,
+    /// on disk and recorded, deletes ALL of the burst's per-frame raw files (.dng/.lsb/.cfa). Kept: merged DNG,
     /// HEIC/TIFF/JPEG outputs, manifest.json, frame_NNN.json, motion.json, scene.json.
     private func freeRawFrames(samples: [FrameSample], stack: FullResRenderOutput, mergedDNG: URL?,
                                settings: ProcessingSettings) {
-        guard BurstStorage.deleteRawAfterProcessing, let dir = samples.first?.url.deletingLastPathComponent() else { return }
+        guard BurstStorage.deleteRawAfterProcessing, let dir = samples.first?.url.deletingLastPathComponent(),
+              !FrameStore.isCapturing(burstDirectory: dir) else { return }
         guard BurstStorage.outputsConfirmed([stack.previewURL, stack.toneMappedURL]),
               !settings.writeMergedDNG || BurstStorage.outputsConfirmed([mergedDNG]) else { return }
-        BurstStorage.deleteRawFrames(in: dir, frameBases: Set(samples.map { $0.url.deletingPathExtension().lastPathComponent }))
+        // Every raw file of the burst goes, including frames that were not merged and orphans: the
+        // burst cannot be reprocessed afterwards anyway (raw_removed.json), so leftovers only waste space.
+        BurstStorage.deleteRawFrames(in: dir)
     }
 
     static func processedDirectory() throws -> URL {

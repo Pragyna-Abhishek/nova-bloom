@@ -278,11 +278,8 @@ enum BayerPipeline {
             }
             output.stack = FullResRenderOutput(previewURL: developed.previewURL, toneMappedURL: developed.heicURL,
                                                linearURL: nil, width: developed.width, height: developed.height)
-            if settings.saveToPhotos {
-                let url = developed.heicURL
-                Task.detached { try? await PhotoLibrarySaver.save(url: url) }
-            }
             output.notes += " (Apple raw engine)"
+            embedMetadata([output.stack], frames: frames, framesMerged: merged.framesMerged, reference: reference)
             return output
         }
 
@@ -302,6 +299,8 @@ enum BayerPipeline {
                         settings: settings, orientation: orientation, directory: directory, profiler: profiler,
                         vignette: vignette, label: "\(run)-single")
                 }
+                embedMetadata([output.stack, output.single], frames: frames, framesMerged: merged.framesMerged,
+                              reference: reference)
                 return output
             } catch let error as NSError where isRendererUnavailable(error) {
                 // Renderer not implemented yet: use the half-resolution path below.
@@ -314,6 +313,20 @@ enum BayerPipeline {
                                      orientation: orientation, directory: directory)
         }
         return output
+    }
+
+    /// Writes the reference frame's capture metadata (date, camera, lens, ISO, per-frame shutter, "N x t s"
+    /// description) into the tone-mapped outputs. Failures leave the file as rendered.
+    private static func embedMetadata(_ outputs: [FullResRenderOutput?], frames: [BayerBurstFrame],
+                                      framesMerged: Int, reference: BayerBurstFrame) {
+        let urls = outputs.compactMap { $0?.toneMappedURL }
+        guard !urls.isEmpty else { return }
+        let exposures = frames.map(\.info.exposure)
+        let total = framesMerged == exposures.count
+            ? exposures.reduce(0, +)
+            : Double(framesMerged) * reference.info.exposure
+        OutputMetadata.embed(into: urls, referenceDNG: reference.dngURL, iso: reference.info.iso,
+                             shutter: reference.info.exposure, framesMerged: framesMerged, totalExposure: total)
     }
 
     /// True for the "not implemented" error thrown by the placeholder `FullResRenderer`.

@@ -73,6 +73,34 @@ enum LowLight {
         return (max(Double(ys[n / 2]) / sig, spread), sig)
     }
 
+    /// Bright-end SNR on 8x8-cell block means (noise / 8): 95th percentile of the block luma over its sigma,
+    /// minus the 1.64 sigma pure noise reaches there (a noise-only frame reads ~0). Tells a frame with a real
+    /// lit subject (a lamp-lit wall: several sigma at block scale although < 1 sigma per cell) from one
+    /// without photons even when the per-cell SNR of both is below 1.
+    static func peakSNR(_ q: QuadImage, offsets: [Double], neutral: [Double], matrix m: [Double]) -> Double {
+        let B = 8
+        let k = DNGColor.p3Luma
+        var w = [Double](repeating: 0, count: 3)
+        for c in 0..<3 { w[c] = k[0] * m[c] + k[1] * m[3 + c] + k[2] * m[6 + c] }
+        let wr = w[0] / neutral[0], wg = w[1], wb = w[2] / neutral[2]
+        let bw = q.width / B, bh = q.height / B
+        guard bw >= 4, bh >= 4 else { return 0 }
+        var means = [Float](repeating: 0, count: bw * bh), sig = [Float](repeating: 0, count: bw * bh)
+        for by in 0..<bh { for bx in 0..<bw {
+            var sy = 0.0, sv = 0.0
+            for y in 0..<B { for x in 0..<B {
+                let i = (by * B + y) * q.width + bx * B + x
+                sy += wr * (Double(q.r[i]) - offsets[0]) + wg * (Double(q.g[i]) - offsets[1]) + wb * (Double(q.b[i]) - offsets[2])
+                sv += wr * wr * Double(q.vr[i]) + wg * wg * Double(q.vg[i]) + wb * wb * Double(q.vb[i])
+            } }
+            means[by * bw + bx] = Float(sy / Double(B * B)); sig[by * bw + bx] = Float((sv / Double(B * B * B * B)).squareRoot())
+        } }
+        let s = sig.sorted()[sig.count / 2]
+        guard s > 1e-12 else { return 1000 }
+        let sorted = means.sorted()
+        return max(Double(sorted[Int(Double(sorted.count - 1) * 0.95)] / s) - 1.64, 0)
+    }
+
     /// Detail kept at full resolution for a pixel whose denoised luma / sigma is `snr` (strength s).
     @inline(__always) static func detailKeep(snr: Float, lo: Float, hi: Float) -> Float {
         let t = min(max((snr - lo) / (hi - lo), 0), 1)

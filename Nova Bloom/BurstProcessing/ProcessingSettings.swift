@@ -46,7 +46,7 @@ struct ProcessingSettings: Codable, Equatable {
     /// Motion robustness k: a pixel differing from the reference by more than k sigma is down-weighted.
     var motionRobustness: Double = 3.0
     /// Also writes a single-frame (reference only) render through the same renderer for A/B comparison.
-    var writeSingleFrameBaseline: Bool = true
+    var writeSingleFrameBaseline: Bool = false
     /// Residual chroma noise suppression 0...1.
     var chromaDenoise: Double = 0.8
     /// Residual luma noise suppression 0...1 (edge-aware).
@@ -150,7 +150,7 @@ struct ProcessingSettings: Codable, Equatable {
         alignFrames = try container.decodeIfPresent(Bool.self, forKey: .alignFrames) ?? true
         fullResolution = try container.decodeIfPresent(Bool.self, forKey: .fullResolution) ?? true
         motionRobustness = try container.decodeIfPresent(Double.self, forKey: .motionRobustness) ?? 3.0
-        writeSingleFrameBaseline = try container.decodeIfPresent(Bool.self, forKey: .writeSingleFrameBaseline) ?? true
+        writeSingleFrameBaseline = try container.decodeIfPresent(Bool.self, forKey: .writeSingleFrameBaseline) ?? false
         chromaDenoise = try container.decodeIfPresent(Double.self, forKey: .chromaDenoise) ?? 0.8
         lumaDenoise = try container.decodeIfPresent(Double.self, forKey: .lumaDenoise) ?? 0.5
         sharpness = try container.decodeIfPresent(Double.self, forKey: .sharpness) ?? 0.3

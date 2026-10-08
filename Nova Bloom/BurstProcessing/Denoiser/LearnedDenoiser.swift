@@ -351,10 +351,14 @@ final class LearnedDenoiser {
 
     /// Strengths of the classic stages that follow the learned denoiser: it has already removed most
     /// luma and chroma noise, so only a light chroma pass and the (noise-cored) sharpening remain.
-    static func classicParams(after p: RenderParams) -> RenderParams {
+    ///
+    /// `mix` < 1 (ML blended with the unfiltered image): strengths are interpolated between the untouched
+    /// and the light settings, so the classic NLM still cleans what the partial ML did not.
+    static func classicParams(after p: RenderParams, mix: Float = 1) -> RenderParams {
         var q = p
-        q.chromaStrength = p.chromaStrength * 0.35
-        q.lumaStrength = 0
+        let t = min(max(mix, 0), 1)
+        q.chromaStrength = p.chromaStrength * (1 - 0.65 * t)
+        q.lumaStrength = p.lumaStrength * (1 - t)
         return q
     }
 }

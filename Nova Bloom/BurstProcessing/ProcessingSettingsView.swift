@@ -43,7 +43,6 @@ struct ProcessingSettingsView: View {
                         Text("Apple RAW (merged DNG)").tag(ProcessingSettings.RenderEngine.apple)
                     }
                     Toggle("Write merged DNG", isOn: $settings.writeMergedDNG)
-                    Toggle("Save to Photos", isOn: $settings.saveToPhotos)
                 }
 
                 Section(header: Text("Experimental")) {

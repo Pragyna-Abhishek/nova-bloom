@@ -359,9 +359,12 @@ final class RenderTests: XCTestCase {
         // A golden wall (R above, B below as-shot): no tint correction, so B's neutral never goes up.
         let golden = RenderAnalysis.whiteBalance(scene(1.3, 0.7), offsets: [0, 0, 0], asShot: asShot)
         XCTAssertLessThanOrEqual(golden.neutral[2], asShot[2] * (1 + 1e-6))
-        // A green-excess wall is left alone by the tint term.
+        // A green-excess wall (R and B both 20% below green) is now corrected symmetrically: both neutrals go
+        // down (gains up), bounded at 15%. A neutral wall is untouched (see RenderLowKeyTests).
         let greenish = RenderAnalysis.whiteBalance(scene(0.8, 0.8), offsets: [0, 0, 0], asShot: asShot)
-        XCTAssertLessThanOrEqual(greenish.neutral[0] / asShot[0], 1.0 + 1e-6)
+        XCTAssertLessThan(greenish.neutral[0] / asShot[0], 0.95)
+        XCTAssertLessThan(greenish.neutral[2] / asShot[2], 0.95)
+        XCTAssertGreaterThanOrEqual(greenish.neutral[0] / asShot[0], 1 / 1.15 - 1e-6)
     }
 
     func testAutoExposureLiftsDarkSceneAndNeverDarkens() {

@@ -17,6 +17,7 @@ enum CameraManagerError: LocalizedError {
     case noCameraAvailable
     case sessionNotRunning
     case captureStalled
+    case saveStalled(frames: Int)
     case insufficientStorage(needed: Int64, available: Int64)
 
     var errorDescription: String? {
@@ -25,6 +26,8 @@ enum CameraManagerError: LocalizedError {
             return "Not enough storage for a burst: \(DiskBudget.format(available)) free, about \(DiskBudget.format(needed)) needed. Delete raw frames or old bursts in the gallery."
         case .captureStalled:
             return "The camera stopped delivering frames at these exposure settings. Try a lower Max ISO."
+        case .saveStalled(let frames):
+            return "Saving the last burst stalled; \(frames) frame(s) could not be written and were skipped. The rest was kept."
         case .authorizationDenied:
             return "Camera access is required to capture photos."
         case .noCameraAvailable:
@@ -155,8 +158,21 @@ final class CameraManager: NSObject, ObservableObject {
     }
     @Published private(set) var proRAWSupported = false
     @Published var diagnosticsMode = false
+    @Published var startDelay: StartDelay = StartDelay.stored() {
+        didSet { startDelay.save() }
+    }
+    /// Seconds left of the self-timer before a burst starts, nil when no countdown runs. Main thread.
+    @Published private(set) var countdown: Int?
+    private var countdownToken = 0
+    /// Called on the main queue once a burst is fully saved (files, manifest, Core Data): the hook for
+    /// processing automatically after capture (ContentView wires it to ProcessingQueue).
+    var onBurstFinished: ((FinishedBurst) -> Void)?
     @Published var sceneName = ""
     @Published private(set) var isBursting = false
+    /// True from the moment capture ends until the burst's frame saves are done (or given up on): the shutter
+    /// is not red any more but a new burst has to wait (the burst state is single-instance). Bounded by
+    /// `SaveWatchdog.stallLimit`.
+    @Published private(set) var isSavingBurst = false
     @Published private(set) var calibrationSummary: String?
     @Published private(set) var burstProgress = ""
     @Published private(set) var lastManifestSummary: String?
@@ -195,7 +211,10 @@ final class CameraManager: NSObject, ObservableObject {
     private var burstDirectory: URL?
     private var burstStartTime: Date?
     private var lastPhotoTimestamp: Double?
-    private let saveGroup = DispatchGroup()
+    /// Saves of the burst in progress; replaced at the start of every burst. sessionQueue.
+    private var saves = SaveTracker()
+    /// Incremented per burst: a save finishing after its burst was finalized must not touch the next one.
+    private var burstGeneration = 0
     private var recordsByIndex: [Int: CaptureFrameRecord] = [:]
     /// Watchdog state (sessionQueue): consecutive frames that never completed, frames delivered.
     private var stalledFrames = 0
@@ -205,6 +224,29 @@ final class CameraManager: NSObject, ObservableObject {
     private var manifestNote: String?
     private var manifestNightPlan: NightPlanRecord?
     private var burstIsProRAW = false
+    /// Why the running burst is ending early (BurstEndReason), nil for a full run. sessionQueue.
+    private var stopReason: String?
+    /// Set once finishBurstIfNeeded has committed to finishing, so it runs once. sessionQueue.
+    private var isFinishing = false
+    /// Frames whose capture was started / resolved (delivered or skipped by the watchdog). sessionQueue.
+    private var framesResolved = 0
+    private var saveFailures = 0
+    private var motionStrikes = 0
+    private var motionCheckedIndex = -1
+    private var burstPlannedTripod = false
+    private var shortenedFromFrames: Int?
+    private var freeBytesAtStart: Int64?
+    /// Each queued save holds the Bayer plane, the DNG and the decoded mosaic (~70 MB): two at a time, at
+    /// most four waiting, then the capture pauses instead of letting the backlog grow until the app is killed.
+    private static let maxPendingSaves = 4
+    private var saveQueue = CameraManager.makeSaveQueue()
+    private static func makeSaveQueue() -> OperationQueue {
+        let queue = OperationQueue()
+        queue.name = "camera.save.queue"
+        queue.qualityOfService = .userInitiated
+        queue.maxConcurrentOperationCount = 2
+        return queue
+    }
 
     // Preview metering (video data output, ~2 fps) and gyro shake, shared across queues under `meterLock`.
     private let videoOutput = AVCaptureVideoDataOutput()
@@ -360,7 +402,43 @@ final class CameraManager: NSObject, ObservableObject {
             guard self.session.isRunning else { return }
             self.session.stopRunning()
             self.stopGyroMonitoring()
+            DispatchQueue.main.async { self.cancelCountdown() }
             DispatchQueue.main.async { self.isSessionRunning = false }
+        }
+    }
+
+    // MARK: - Shutter / self-timer
+    /// The shutter button. Main thread. Tapping during a countdown cancels it (nothing is created); a burst
+    /// in progress is stopped by the UI via `stopBurst()`. The night plan and still detection run when the
+    /// countdown ends (inside `captureBurst`), so the tap itself cannot read as hand shake.
+    func shutterPressed() {
+        if countdown != nil { cancelCountdown(); return }
+        guard !isBursting, !isSavingBurst else { return }
+        let seconds = startDelay.seconds(diagnostics: diagnosticsMode)
+        guard seconds > 0 else { captureBurst(); return }
+        countdownToken += 1
+        let token = countdownToken
+        countdown = seconds
+        tickCountdown(token: token)
+    }
+
+    func cancelCountdown() {
+        countdownToken += 1
+        countdown = nil
+    }
+
+    /// Every tick re-arms itself unconditionally, so the countdown always reaches the start (or is cancelled):
+    /// it cannot leave the shutter stuck.
+    private func tickCountdown(token: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, token == self.countdownToken, let left = self.countdown else { return }
+            if left <= 1 {
+                self.countdown = nil
+                self.captureBurst()
+            } else {
+                self.countdown = left - 1
+                self.tickCountdown(token: token)
+            }
         }
     }
 
@@ -392,6 +470,31 @@ final class CameraManager: NSObject, ObservableObject {
                 self?.sessionQueue.async { self?.captureNextPhoto() }
             }
         }
+    }
+
+    /// Stops a running burst cleanly: the frame in flight finishes and is saved, captured frames are kept,
+    /// the manifest is marked cancelled and auto modes come back. A burst with no frame yet is discarded.
+    func stopBurst() {
+        sessionQueue.async {
+            guard self.isCapturingBurst, self.stopReason == nil else { return }
+            if self.calibrationPlan != nil {
+                // A partial calibration grid is useless: drop it.
+                self.cancelCurrentBurst()
+                DispatchQueue.main.async { self.calibrationSummary = "Calibration cancelled" }
+                return
+            }
+            self.endBurstEarly(reason: BurstEndReason.user, message: "Stopping…")
+        }
+    }
+
+    /// Truncates the plan to the frames already started and finishes once the in-flight frame (if any) is
+    /// delivered. Call on sessionQueue.
+    private func endBurstEarly(reason: String, message: String) {
+        guard isCapturingBurst, stopReason == nil else { return }
+        stopReason = reason
+        plannedFrames = Array(plannedFrames.prefix(nextSequenceIndex))
+        DispatchQueue.main.async { self.burstProgress = message }
+        if framesResolved >= nextSequenceIndex { finishBurstIfNeeded() }
     }
 
     /// Lens-covered calibration: a grid of ISO x shutter dark frames, analysed into NoiseCalibration.
@@ -436,12 +539,15 @@ final class CameraManager: NSObject, ObservableObject {
         plannedFrames = makeExposurePlan(frameCount: requestedFrames)
         guard !plannedFrames.isEmpty else { return false }
         // Disk space: shorten the plan to what fits (keeping DiskBudget.reserveBytes free) or refuse.
+        shortenedFromFrames = nil
+        freeBytesAtStart = DiskBudget.availableBytes()
         if let available = DiskBudget.availableBytes() {
             switch DiskBudget.decide(planned: plannedFrames.count, available: available,
                                      allowShortening: calibrationPlan == nil) {
             case .proceed:
                 break
             case .shortened(let frames, let planned):
+                shortenedFromFrames = planned
                 plannedFrames = Array(plannedFrames.prefix(frames))
                 let note = "Low storage (\(DiskBudget.format(available)) free): capturing \(frames) of \(planned) frames."
                 DispatchQueue.main.async { self.exposureWarning = note }
@@ -498,6 +604,7 @@ final class CameraManager: NSObject, ObservableObject {
             }
         }
         guard didCreate else { return false }
+        FrameStore.beginCapturing(burstID: burstID)
 
         var m = BurstManifest(burstID: burstID,
                               startedAt: Date(),
@@ -517,6 +624,9 @@ final class CameraManager: NSObject, ObservableObject {
         if let device = videoDeviceInput?.device {
             m.activeFormat = DeviceCapabilities.activeFormatInfo(device: device, output: photoOutput)
         }
+        m.status = BurstStatus.capturing.rawValue
+        m.shortenedFromFrames = shortenedFromFrames
+        m.freeBytesAtStart = freeBytesAtStart
         manifest = m
         burstDirectory = dir
         burstStartTime = Date()
@@ -524,6 +634,17 @@ final class CameraManager: NSObject, ObservableObject {
         recordsByIndex.removeAll()
         stalledFrames = 0
         framesReceived = 0
+        framesResolved = 0
+        saves = SaveTracker()
+        burstGeneration += 1
+        saveFailures = 0
+        motionStrikes = 0
+        motionCheckedIndex = -1
+        stopReason = nil
+        isFinishing = false
+        burstPlannedTripod = tripod
+        // The manifest exists from the first moment, so a burst the app dies in is still described.
+        CaptureDiagnostics.writeJSON(m, to: dir.appendingPathComponent("manifest.json"))
         startMotionLogging()
         return true
     }
@@ -742,7 +863,9 @@ final class CameraManager: NSObject, ObservableObject {
         let sequenceIndex = nextSequenceIndex
         let plan = plannedFrames[sequenceIndex]
         nextSequenceIndex += 1
-        DispatchQueue.main.async { self.burstProgress = "Frame \(sequenceIndex + 1)/\(self.plannedFrames.count)" }
+        let remaining = plannedFrames[sequenceIndex...].reduce(0.0) { $0 + $1.shutter }
+        let text = Self.progressText(frame: sequenceIndex + 1, of: plannedFrames.count, remainingSeconds: remaining)
+        DispatchQueue.main.async { self.burstProgress = text }
 
         // The exposure completion handler is not guaranteed to fire (seen at max ISO + 1 s), so it
         // carries a deadline; the frame's EXIF still records what was actually used.
@@ -760,6 +883,11 @@ final class CameraManager: NSObject, ObservableObject {
         })
     }
 
+    /// "Frame 12/48 · 36 s left" (remaining = shutters of this and the following frames).
+    static func progressText(frame: Int, of total: Int, remainingSeconds: Double) -> String {
+        "Frame \(frame)/\(total) · \(Int(remainingSeconds.rounded(.up))) s left"
+    }
+
     /// Seconds beyond the shutter to wait for a frame's delegate callbacks before skipping it.
     private static let captureWatchdogSlack = 15.0
     /// Consecutive stalled frames after which the burst is ended with what it has.
@@ -772,9 +900,11 @@ final class CameraManager: NSObject, ObservableObject {
             guard let self, self.isCapturingBurst,
                   self.pendingCaptureIDs.removeValue(forKey: id) != nil else { return }
             self.stalledFrames += 1
+            self.framesResolved += 1
             DispatchQueue.main.async { self.burstProgress = "Frame timed out" }
             if self.stalledFrames >= Self.maxStalledFrames {
                 self.nextSequenceIndex = self.plannedFrames.count
+                if self.stopReason == nil { self.stopReason = BurstEndReason.stalled }
                 if self.framesReceived == 0 {
                     self.cancelCurrentBurst()
                     DispatchQueue.main.async { self.lastError = CameraManagerError.captureStalled }
@@ -808,16 +938,26 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     private func scheduleNextCapture() {
-        guard isCapturingBurst else { return }
-        // Long (tripod) bursts run the sensor for a minute or more: stop early, keeping the captured
-        // frames, when the device reaches serious/critical thermal state.
-        if plannedFrames.count > NightExposurePlanner.nightMaxFrames, framesReceived >= NightExposurePlanner.minFrames,
-           nextSequenceIndex < plannedFrames.count, pendingCaptureIDs.isEmpty,
-           ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue {
-            plannedFrames = Array(plannedFrames.prefix(nextSequenceIndex))
-            DispatchQueue.main.async { self.burstProgress = "Device hot: ending burst early" }
-            finishBurstIfNeeded()
+        guard isCapturingBurst, !isFinishing else { return }
+        // Saves are slower than the capture cadence on a 1 s burst: wait for the backlog to drain rather
+        // than hold dozens of 70 MB buffers in memory.
+        if saves.pending >= Self.maxPendingSaves, nextSequenceIndex < plannedFrames.count {
+            if SaveWatchdog.isStalled(pending: saves.pending, secondsSinceProgress: saves.secondsSinceProgress()) {
+                // A save hung: waiting longer would hold the burst (and the shutter) forever. Keep what is saved.
+                NSLog("CameraManager: saves stalled while waiting to capture frame %d; ending burst", nextSequenceIndex)
+                endBurstEarly(reason: BurstEndReason.saveStalled, message: "Saving stalled: ending burst")
+                return
+            }
+            sessionQueue.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.scheduleNextCapture() }
             return
+        }
+        if nextSequenceIndex < plannedFrames.count, pendingCaptureIDs.isEmpty,
+           motionCheckedIndex != nextSequenceIndex {
+            motionCheckedIndex = nextSequenceIndex
+            if let reason = earlyEndReason() {
+                endBurstEarly(reason: reason.0, message: reason.1)
+                if isFinishing || !isCapturingBurst { return }
+            }
         }
         if chunkDelay > 0 {
             sessionQueue.asyncAfter(deadline: .now() + chunkDelay) { [weak self] in
@@ -828,20 +968,66 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
+    /// Per-frame-boundary reasons to stop keeping what was captured: thermal (long bursts), the phone
+    /// being picked up during a tripod plan in Auto stability, or the disk filling up.
+    private func earlyEndReason() -> (String, String)? {
+        // Long (tripod) bursts run the sensor for a minute or more: stop early when the device reaches
+        // serious/critical thermal state.
+        if plannedFrames.count > NightExposurePlanner.nightMaxFrames, framesReceived >= NightExposurePlanner.minFrames,
+           ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue {
+            return (BurstEndReason.thermal, "Device hot: ending burst early")
+        }
+        if framesReceived >= 1, DiskBudget.shouldStopBurst(available: DiskBudget.availableBytes()) {
+            return (BurstEndReason.storage, "Storage almost full: ending burst early")
+        }
+        if framesReceived >= 1, calibrationPlan == nil {
+            let moving = NightExposurePlanner.isMovingDuringTripodBurst(stability: stabilityMode,
+                                                                        plannedTripod: burstPlannedTripod,
+                                                                        gyroRMS: currentGyroRMS())
+            let decision = NightExposurePlanner.motionStopDecision(strikes: motionStrikes, moving: moving)
+            motionStrikes = decision.strikes
+            if decision.stop { return (BurstEndReason.motion, "Phone moved: ending burst early") }
+        }
+        return nil
+    }
+
     private func finishBurstIfNeeded() {
-        guard isCapturingBurst,
+        guard isCapturingBurst, !isFinishing,
               nextSequenceIndex >= plannedFrames.count,
               pendingCaptureIDs.isEmpty else { return }
+        // Stopped before a single frame arrived: nothing to keep.
+        if framesReceived == 0, stopReason != nil {
+            cancelCurrentBurst()
+            return
+        }
+        isFinishing = true
 
         let burstID = activeBurstObjectID
-        let framesCaptured = nextSequenceIndex
         let motionPayload = stopMotionLogging()
-        // Wait for all background file writes before finalizing.
-        saveGroup.notify(queue: sessionQueue) { [weak self] in
+        // Capture is over: give the camera back at once (live auto exposure, shutter released). Only the
+        // frame writes still run; the burst stays registered in FrameStore until they are done.
+        restoreAutoModes()
+        setMeteringPaused(false)
+        DispatchQueue.main.async {
+            self.isBursting = false
+            self.isSavingBurst = true
+            self.burstProgress = "Saving…"
+        }
+        // Wait for all background file writes before finalizing, but never forever.
+        whenSavesSettled(saves) { [weak self] drained in
             guard let self else { return }
             let wasCalibration = self.calibrationPlan != nil
             let dir = self.burstDirectory
-            self.writeManifest(motion: motionPayload)
+            let framesCaptured = max(self.recordsByIndex.count, 0)
+            let uuid = self.manifest?.burstID
+            let isDiagnostic = wasCalibration || (self.manifest?.diagnostics ?? false)
+            let usableFrames = self.recordsByIndex.values.filter { $0.errorDescription == nil && $0.pixelBuffer.available }.count
+            let status: BurstStatus = self.stopReason == BurstEndReason.user ? .cancelled : .complete
+            if !drained {
+                if self.stopReason == nil || self.stopReason == BurstEndReason.stalled { self.stopReason = BurstEndReason.saveStalled }
+                DispatchQueue.main.async { self.lastError = CameraManagerError.saveStalled(frames: max(self.nextSequenceIndex - framesCaptured, 1)) }
+            }
+            self.writeManifest(status: status, motion: motionPayload)
             if wasCalibration {
                 self.calibrationPlan = nil
                 var text = "Calibration failed: no Bayer planes captured"
@@ -863,29 +1049,78 @@ final class CameraManager: NSObject, ObservableObject {
                     DispatchQueue.main.async { self.lastError = error }
                 }
             }
-            self.restoreAutoModes()
             self.isCapturingBurst = false
-            self.setMeteringPaused(false)
+            self.isFinishing = false
+            self.stopReason = nil
             self.plannedFrames.removeAll()
             self.nextSequenceIndex = 0
             self.activeBurstObjectID = nil
             self.manifest = nil
+            // All frame files, sidecars, the manifest and the Core Data rows are written: processing may start.
+            if let uuid { FrameStore.endCapturing(burstID: uuid) }
             DispatchQueue.main.async {
                 self.isBursting = false
+                self.isSavingBurst = false
                 self.burstProgress = ""
+                if let uuid {
+                    self.onBurstFinished?(FinishedBurst(id: uuid, status: status, frames: usableFrames,
+                                                        isDiagnostic: isDiagnostic))
+                }
             }
         }
     }
 
-    private func writeManifest(motion: String?) {
+    /// Runs `body` exactly once on sessionQueue: with `true` when every save of `tracker` has finished, or
+    /// with `false` when none has made progress for `SaveWatchdog.stallLimit` (a save hung). In the stalled
+    /// case the save queue is replaced so the hung operations cannot block the next burst's saves.
+    private func whenSavesSettled(_ tracker: SaveTracker, _ body: @escaping (_ drained: Bool) -> Void) {
+        final class Flag { var done = false }
+        let flag = Flag()
+        tracker.group.notify(queue: sessionQueue) {
+            guard !flag.done else { return }
+            flag.done = true
+            body(true)
+        }
+        func poll() {
+            sessionQueue.asyncAfter(deadline: .now() + SaveWatchdog.checkInterval) { [weak self] in
+                guard let self, !flag.done else { return }
+                if SaveWatchdog.isStalled(pending: tracker.pending, secondsSinceProgress: tracker.secondsSinceProgress()) {
+                    flag.done = true
+                    NSLog("CameraManager: %d frame save(s) made no progress for %.0f s; finalizing the burst without them",
+                          tracker.pending, tracker.secondsSinceProgress())
+                    if tracker === self.saves {   // no newer burst owns the queue yet
+                        self.saveFailures += tracker.pending
+                        self.saveQueue.cancelAllOperations()
+                        self.saveQueue = Self.makeSaveQueue()
+                        self.burstGeneration += 1   // a late save must not write into the next burst's state
+                    }
+                    body(false)
+                } else {
+                    poll()
+                }
+            }
+        }
+        poll()
+    }
+
+    /// Rewrites manifest.json (atomically) from the burst state: called at the start, after every saved
+    /// frame (`final` false: status capturing) and when the burst finishes. sessionQueue.
+    private func writeManifest(status: BurstStatus, motion: String? = nil) {
         guard var m = manifest, let dir = burstDirectory else { return }
+        let final = status != .capturing
         m.frames = recordsByIndex.values.sorted { $0.index < $1.index }
-        m.failedFrames = max(0, m.plannedFrames - m.frames.count) + m.frames.filter { $0.errorDescription != nil }.count
+        m.status = status.rawValue
+        m.endReason = stopReason
+        m.updatedAt = Date()
+        m.saveFailures = saveFailures > 0 ? saveFailures : nil
+        let started = min(nextSequenceIndex, m.plannedFrames)
+        m.failedFrames = final ? max(0, started - m.frames.count) + m.frames.filter { $0.errorDescription != nil }.count : 0
         m.mismatchedFrames = m.frames.filter { !$0.exposureMatchesRequest }.count
         m.captureDurationSeconds = Date().timeIntervalSince(burstStartTime ?? m.startedAt)
         let intervals = m.frames.compactMap { $0.intervalFromPrevious }
         m.meanFrameInterval = intervals.isEmpty ? nil : intervals.reduce(0, +) / Double(intervals.count)
         CaptureDiagnostics.writeJSON(m, to: dir.appendingPathComponent("manifest.json"))
+        guard final else { return }
         if let motion, let data = motion.data(using: .utf8) {
             try? data.write(to: dir.appendingPathComponent("motion.json"), options: .atomic)
         }
@@ -895,6 +1130,7 @@ final class CameraManager: NSObject, ObservableObject {
         if let mean = m.meanFrameInterval { summary += String(format: ", %.2fs/frame", mean) }
         summary += ", Bayer buffer \(pixelOK)/\(m.frames.count)"
         if m.mismatchedFrames > 0 { summary += ", \(m.mismatchedFrames) exposure mismatches" }
+        if let reason = m.endReason { summary += ", ended early (\(reason))" }
         let text = summary
         DispatchQueue.main.async { self.lastManifestSummary = text }
     }
@@ -903,7 +1139,10 @@ final class CameraManager: NSObject, ObservableObject {
         _ = stopMotionLogging()
         let burstID = activeBurstObjectID
         let dir = burstDirectory
+        let uuid = manifest?.burstID
         isCapturingBurst = false
+        isFinishing = false
+        stopReason = nil
         setMeteringPaused(false)
         plannedFrames.removeAll()
         pendingCaptureIDs.removeAll()
@@ -913,10 +1152,13 @@ final class CameraManager: NSObject, ObservableObject {
         burstDirectory = nil
         calibrationPlan = nil
         restoreAutoModes()
-        DispatchQueue.main.async { self.exposureWarning = nil; self.isBursting = false; self.burstProgress = "" }
-        saveGroup.notify(queue: sessionQueue) { [weak self] in
+        DispatchQueue.main.async { self.exposureWarning = nil; self.isBursting = false; self.isSavingBurst = false; self.burstProgress = "" }
+        // The burst state is already released (a new burst may start); the folder is removed once its saves
+        // have drained or been given up on.
+        whenSavesSettled(saves) { [weak self] _ in
             guard let self else { return }
             if let dir { try? FileManager.default.removeItem(at: dir) }
+            if let uuid { FrameStore.endCapturing(burstID: uuid) }
             if let burstID {
                 self.context.performAndWait {
                     if let burst = try? self.context.existingObject(with: burstID) as? BurstSession {
@@ -1051,7 +1293,8 @@ final class CameraManager: NSObject, ObservableObject {
                            evBias: Double,
                            burstID: NSManagedObjectID,
                            burstDir: URL,
-                           burstUUID: UUID) {
+                           burstUUID: UUID,
+                           generation: Int) {
         let base = FrameStore.frameBaseName(index: record.index)
         let ext = record.isProRAW || record.dngFile != nil ? "dng" : "jpg"
         let fileURL = burstDir.appendingPathComponent("\(base).\(ext)")
@@ -1075,7 +1318,11 @@ final class CameraManager: NSObject, ObservableObject {
                 }
             }
             rec.dngFile = fileURL.lastPathComponent
-            CaptureDiagnostics.writeJSON(rec, to: burstDir.appendingPathComponent("\(base).json"))
+            // The sidecar is the commit marker: written last (atomically), so a frame exists for the
+            // loaders only when its DNG and .lsb/.cfa are already on disk.
+            guard CaptureDiagnostics.writeJSON(rec, to: burstDir.appendingPathComponent("\(base).json")) else {
+                throw CocoaError(.fileWriteOutOfSpace)
+            }
             let isRaw = ext == "dng"
             context.performAndWait {
                 guard let burst = try? context.existingObject(with: burstID) as? BurstSession else { return }
@@ -1094,12 +1341,32 @@ final class CameraManager: NSObject, ObservableObject {
                 ent.captureRole = rec.role
                 do { try context.save() } catch { DispatchQueue.main.async { self.lastError = error } }
             }
-            sessionQueue.async { self.recordsByIndex[rec.index] = rec }
+            sessionQueue.async {
+                guard self.manifest != nil, generation == self.burstGeneration else { return }
+                self.recordsByIndex[rec.index] = rec
+                self.writeManifest(status: .capturing)
+            }
             if !isRaw, let ui = UIImage(data: dngData) {
                 DispatchQueue.main.async { self.latestPreviewImage = ui }
             }
         } catch {
+            // Half-written frame (disk full, I/O error): remove its files so no orphan DNG is left, and
+            // stop the burst when the disk is full instead of failing every following frame too.
+            for ext in ["dng", "jpg", RawFrameCodec.residualExtension, RawFrameCodec.legacyExtension, "json"] {
+                try? FileManager.default.removeItem(at: burstDir.appendingPathComponent("\(base).\(ext)"))
+            }
+            let nsError = error as NSError
+            let diskFull = nsError.code == NSFileWriteOutOfSpaceError
+                || (nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOSPC))
+                || (nsError.userInfo[NSUnderlyingErrorKey] as? NSError)?.code == Int(ENOSPC)
             DispatchQueue.main.async { self.lastError = error }
+            sessionQueue.async {
+                guard generation == self.burstGeneration else { return }
+                self.saveFailures += 1
+                if diskFull || DiskBudget.shouldStopBurst(available: DiskBudget.availableBytes()) {
+                    self.endBurstEarly(reason: BurstEndReason.storage, message: "Storage full: ending burst early")
+                }
+            }
         }
     }
 
@@ -1217,11 +1484,13 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
                 dng: meta.dng,
                 exif: meta.exif,
                 errorDescription: nil)
-            self.saveGroup.enter()
-            DispatchQueue.global(qos: .utility).async {
-                defer { self.saveGroup.leave() }
+            let tracker = self.saves
+            let generation = self.burstGeneration
+            tracker.begin()
+            self.saveQueue.addOperation {
+                defer { tracker.end() }   // balanced on every path of the save
                 self.saveFrame(dngData: data, cfa: cfa, record: record, evBias: plan.evBias,
-                               burstID: burstID, burstDir: dir, burstUUID: burstUUID)
+                               burstID: burstID, burstDir: dir, burstUUID: burstUUID, generation: generation)
             }
         }
     }
@@ -1236,6 +1505,7 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             // A frame the watchdog already skipped must not schedule a second next capture.
             guard self.isCapturingBurst,
                   self.pendingCaptureIDs.removeValue(forKey: resolvedSettings.uniqueID) != nil else { return }
+            self.framesResolved += 1
             if self.pendingCaptureIDs.isEmpty {
                 if self.nextSequenceIndex >= self.plannedFrames.count {
                     self.finishBurstIfNeeded()
