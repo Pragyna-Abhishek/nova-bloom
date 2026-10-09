@@ -139,6 +139,10 @@ struct BurstManifest: Codable {
     var mode: String
     var activeFormat: ActiveFormatInfo?
     var focusLensPosition: Double?
+    /// Whether autofocus had settled when focus was locked (false: the lens was still hunting), and how the
+    /// locked position was chosen (FocusLockChoice.source). Optional: added later.
+    var focusConverged: Bool?
+    var focusSource: String?
     var whiteBalanceGains: [Double]?
     var plannedFrames: Int
     var failedFrames: Int = 0

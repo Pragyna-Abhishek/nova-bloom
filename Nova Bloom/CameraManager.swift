@@ -19,9 +19,12 @@ enum CameraManagerError: LocalizedError {
     case captureStalled
     case saveStalled(frames: Int)
     case insufficientStorage(needed: Int64, available: Int64)
+    case busy(String)
 
     var errorDescription: String? {
         switch self {
+        case .busy(let message):
+            return message
         case .insufficientStorage(let needed, let available):
             return "Not enough storage for a burst: \(DiskBudget.format(available)) free, about \(DiskBudget.format(needed)) needed. Delete raw frames or old bursts in the gallery."
         case .captureStalled:
@@ -99,6 +102,8 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var lastError: Error?
     /// Shown as an alert when a burst is refused for lack of disk space.
     @Published var storageAlert: String?
+    /// Why a start request (shutter, countdown end, calibration) was refused; shown as an alert. Main thread.
+    @Published var startNotice: String?
     @Published var latestPreviewImage: UIImage?
     @Published private(set) var authorizationStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
     /// Frame count; with the auto night plan this is the maximum number of long frames.
@@ -193,8 +198,13 @@ final class CameraManager: NSObject, ObservableObject {
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var isSessionConfigured = false
     private var isCapturingBurst = false
+    /// Which burst async callbacks belong to (see BurstOwnership). sessionQueue.
+    private var ownership = BurstOwnership()
+    /// Last lens position seen while autofocus was settled, and when (systemUptime). meterLock.
+    private var lastSettledLens: Float?
+    private var lastSettledLensAt = 0.0
     private var plannedFrames: [FrameCapturePlan] = []
-    private var pendingCaptureIDs: [Int64: Int] = [:]
+    private var pendingCaptureIDs: [Int64: PendingCapture] = [:]
     private var nextSequenceIndex = 0
     private var activeBurstObjectID: NSManagedObjectID?
     private let motionManager = CMMotionManager()
@@ -417,7 +427,11 @@ final class CameraManager: NSObject, ObservableObject {
     /// countdown ends (inside `captureBurst`), so the tap itself cannot read as hand shake.
     func shutterPressed() {
         if countdown != nil { cancelCountdown(); return }
-        guard !isBursting, !isSavingBurst else { return }
+        guard !isBursting else { return }
+        guard !isSavingBurst else {
+            startNotice = BurstStartDecision.busySaving
+            return
+        }
         let seconds = startDelay.seconds(diagnostics: diagnosticsMode)
         guard seconds > 0 else { captureBurst(); return }
         countdownToken += 1
@@ -449,45 +463,74 @@ final class CameraManager: NSObject, ObservableObject {
     // MARK: - Capture burst
     func captureBurst() {
         sessionQueue.async {
-            DispatchQueue.main.async { self.exposureWarning = nil }
-            guard self.isSessionRunning else {
-                DispatchQueue.main.async { self.lastError = CameraManagerError.sessionNotRunning }
-                return
-            }
-
-            guard self.photoOutput.connection(with: .video) != nil else {
-                DispatchQueue.main.async { self.lastError = CameraManagerError.noCameraAvailable }
-                return
-            }
-
-            guard !self.isCapturingBurst else { return }
-
-            let frameCount = self.calibrationPlan?.count ?? max(1, min(self.burstCount, 100))
-            guard self.prepareBurstSession(totalFrames: frameCount) else { return }
-
-            self.isCapturingBurst = true
-            self.setMeteringPaused(true)
-            DispatchQueue.main.async { self.isBursting = true; self.burstProgress = "Preparing" }
-            self.pendingCaptureIDs.removeAll()
-            self.nextSequenceIndex = 0
-            self.lockFocusAndWhiteBalance { [weak self] in
-                self?.sessionQueue.async { self?.captureNextPhoto() }
-            }
+            // A refused start must not leave a calibration plan behind for the next, ordinary burst
+            // (but must not clear the plan of a calibration that is running).
+            if !self.startBurst(), !self.isCapturingBurst { self.calibrationPlan = nil }
         }
+    }
+
+    /// Starts a burst; false when it was refused or could not be prepared (the user is told why where the
+    /// reason is not already shown). sessionQueue.
+    private func startBurst() -> Bool {
+        DispatchQueue.main.async { self.exposureWarning = nil }
+        let decision = BurstStartDecision.decide(isCapturing: isCapturingBurst, isFinishing: isFinishing,
+                                                 stopRequested: stopReason != nil)
+        if case .refuse(let message) = decision {
+            DispatchQueue.main.async { self.startNotice = message }
+            return false
+        }
+        guard isSessionRunning else {
+            DispatchQueue.main.async { self.lastError = CameraManagerError.sessionNotRunning; self.startNotice = CameraManagerError.sessionNotRunning.errorDescription }
+            return false
+        }
+        guard photoOutput.connection(with: .video) != nil else {
+            DispatchQueue.main.async { self.lastError = CameraManagerError.noCameraAvailable; self.startNotice = CameraManagerError.noCameraAvailable.errorDescription }
+            return false
+        }
+
+        let frameCount = calibrationPlan?.count ?? max(1, min(burstCount, 100))
+        guard prepareBurstSession(totalFrames: frameCount) else { return false }
+
+        isCapturingBurst = true
+        let token = ownership.begin()
+        setMeteringPaused(true)
+        DispatchQueue.main.async { self.isBursting = true; self.burstProgress = "Preparing" }
+        pendingCaptureIDs.removeAll()
+        nextSequenceIndex = 0
+        lockFocusAndWhiteBalance(token: token) { [weak self] in
+            self?.sessionQueue.async { self?.captureNextPhoto(token: token) }
+        }
+        return true
     }
 
     /// Stops a running burst cleanly: the frame in flight finishes and is saved, captured frames are kept,
     /// the manifest is marked cancelled and auto modes come back. A burst with no frame yet is discarded.
     func stopBurst() {
         sessionQueue.async {
-            guard self.isCapturingBurst, self.stopReason == nil else { return }
-            if self.calibrationPlan != nil {
+            let decision = BurstStopDecision.decide(isCapturing: self.isCapturingBurst, isFinishing: self.isFinishing,
+                                                    stopRequested: self.stopReason != nil,
+                                                    isCalibration: self.calibrationPlan != nil)
+            switch decision {
+            case .ignore:
+                return
+            case .discard:
                 // A partial calibration grid is useless: drop it.
                 self.cancelCurrentBurst()
                 DispatchQueue.main.async { self.calibrationSummary = "Calibration cancelled" }
-                return
+            case .endEarly:
+                self.endBurstEarly(reason: BurstEndReason.user, message: "Stopping…")
+            case .force:
+                // Second tap while the frame in flight has not arrived: stop waiting for it. A burst without
+                // any delivered frame is discarded, otherwise what was captured is finished and kept.
+                if self.framesReceived == 0 {
+                    self.cancelCurrentBurst()
+                } else {
+                    self.framesResolved += self.pendingCaptureIDs.count
+                    self.pendingCaptureIDs.removeAll()
+                    self.nextSequenceIndex = self.plannedFrames.count
+                    self.finishBurstIfNeeded()
+                }
             }
-            self.endBurstEarly(reason: BurstEndReason.user, message: "Stopping…")
         }
     }
 
@@ -504,7 +547,11 @@ final class CameraManager: NSObject, ObservableObject {
     /// Lens-covered calibration: a grid of ISO x shutter dark frames, analysed into NoiseCalibration.
     func captureCalibration() {
         sessionQueue.async {
-            guard !self.isCapturingBurst, let device = self.videoDeviceInput?.device else { return }
+            if self.isCapturingBurst {
+                DispatchQueue.main.async { self.startNotice = BurstStartDecision.busyCapturing }
+                return
+            }
+            guard let device = self.videoDeviceInput?.device else { return }
             let minISO = Double(device.activeFormat.minISO)
             let maxISO = Double(device.activeFormat.maxISO)
             let isos = [minISO, 100, 200, 400, 800, 1600, 3200, maxISO]
@@ -524,7 +571,10 @@ final class CameraManager: NSObject, ObservableObject {
             }
             self.calibrationPlan = plan
             DispatchQueue.main.async { self.calibrationSummary = "Calibrating… keep the lens covered" }
-            self.captureBurst()
+            if !self.startBurst() {
+                self.calibrationPlan = nil
+                DispatchQueue.main.async { self.calibrationSummary = nil }
+            }
         }
     }
 
@@ -803,7 +853,9 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     // MARK: Focus / white balance locks
-    private func lockFocusAndWhiteBalance(completion: @escaping () -> Void) {
+    /// `completion` runs at most once, on whatever queue the device calls back on, and may run for a burst that
+    /// has been stopped meanwhile: callers must re-check ownership (captureNextPhoto(token:) does).
+    private func lockFocusAndWhiteBalance(token: Int, completion: @escaping () -> Void) {
         guard let device = videoDeviceInput?.device else { completion(); return }
         do {
             try device.lockForConfiguration()
@@ -825,12 +877,21 @@ final class CameraManager: NSObject, ObservableObject {
             manifest?.whiteBalanceGains = [Double(clamped.redGain), Double(clamped.greenGain), Double(clamped.blueGain)]
         }
 
-        // Focus: lock at the current lens position. In the dark autofocus can hunt, so if the
-        // lens position is unsettled or the scene is very dark we fall back to ~infinity.
-        let position: Float = device.isAdjustingFocus ? 1.0 : device.lensPosition
+        // Focus: lock where autofocus settled. If the lens is still hunting (dark scene, or continuous AF just
+        // restarted after a stopped burst) the position read now is arbitrary: prefer the last position seen
+        // while settled in this session. The old fallback of 1.0 (the far end) was wrong for the indoor scenes
+        // seen so far, which settle around 0.54-0.62.
+        meterLock.lock()
+        let settled = lastSettledLens
+        let settledAge = settled == nil ? nil : ProcessInfo.processInfo.systemUptime - lastSettledLensAt
+        meterLock.unlock()
+        let choice = FocusLockChoice.decide(isAdjusting: device.isAdjustingFocus, lastSettled: settled, settledAge: settledAge)
+        let position: Float = choice == .lastSettled ? (settled ?? device.lensPosition) : device.lensPosition
         if device.isLockingFocusWithCustomLensPositionSupported {
             lockedFocus = true
             manifest?.focusLensPosition = Double(position)
+            manifest?.focusConverged = choice == .current
+            manifest?.focusSource = choice.source
             let done = Self.once(after: 2, on: sessionQueue, completion)
             device.setFocusModeLocked(lensPosition: position) { _ in done() }
             device.unlockForConfiguration()
@@ -861,8 +922,8 @@ final class CameraManager: NSObject, ObservableObject {
     // MARK: Sequencing (sessionQueue)
     /// Sequential fixed-exposure capture: set exposure, wait for the completion handler,
     /// capture, verify, then immediately capture the next frame.
-    private func captureNextPhoto() {
-        guard isCapturingBurst else { return }
+    private func captureNextPhoto(token: Int) {
+        guard ownership.owns(token) else { return }
         guard nextSequenceIndex < plannedFrames.count else {
             finishBurstIfNeeded()
             return
@@ -881,12 +942,14 @@ final class CameraManager: NSObject, ObservableObject {
         applyExposure(plan: plan, completion: Self.once(after: exposureDeadline, on: sessionQueue) { [weak self] in
             guard let self else { return }
             self.sessionQueue.async {
-                guard self.isCapturingBurst else { return }
+                // The exposure of a burst stopped meanwhile may complete late: it must not take a photo
+                // for (or start a second chain in) the burst that runs now.
+                guard self.ownership.owns(token) else { return }
                 let settings = self.makePhotoSettings(allowProRAW: self.burstIsProRAW)
                 let id = settings.uniqueID
-                self.pendingCaptureIDs[id] = sequenceIndex
+                self.pendingCaptureIDs[id] = PendingCapture(token: token, index: sequenceIndex)
                 self.photoOutput.capturePhoto(with: settings, delegate: self)
-                self.armCaptureWatchdog(id: id, seconds: plan.shutter + Self.captureWatchdogSlack)
+                self.armCaptureWatchdog(id: id, token: token, seconds: plan.shutter + Self.captureWatchdogSlack)
             }
         })
     }
@@ -903,9 +966,9 @@ final class CameraManager: NSObject, ObservableObject {
 
     /// Skips a frame whose capture never completes; after `maxStalledFrames` in a row the burst ends
     /// (keeping captured frames) instead of hanging with the shutter button stuck.
-    private func armCaptureWatchdog(id: Int64, seconds: Double) {
+    private func armCaptureWatchdog(id: Int64, token: Int, seconds: Double) {
         sessionQueue.asyncAfter(deadline: .now() + seconds) { [weak self] in
-            guard let self, self.isCapturingBurst,
+            guard let self, self.ownership.owns(token),
                   self.pendingCaptureIDs.removeValue(forKey: id) != nil else { return }
             self.stalledFrames += 1
             self.framesResolved += 1
@@ -923,7 +986,7 @@ final class CameraManager: NSObject, ObservableObject {
                 if self.nextSequenceIndex >= self.plannedFrames.count {
                     self.finishBurstIfNeeded()
                 } else {
-                    self.scheduleNextCapture()
+                    self.scheduleNextCapture(token: token)
                 }
             }
         }
@@ -945,8 +1008,8 @@ final class CameraManager: NSObject, ObservableObject {
         return fire
     }
 
-    private func scheduleNextCapture() {
-        guard isCapturingBurst, !isFinishing else { return }
+    private func scheduleNextCapture(token: Int) {
+        guard ownership.owns(token), !isFinishing else { return }
         // Saves are slower than the capture cadence on a 1 s burst: wait for the backlog to drain rather
         // than hold dozens of 70 MB buffers in memory.
         if saves.pending >= Self.maxPendingSaves, nextSequenceIndex < plannedFrames.count {
@@ -956,7 +1019,7 @@ final class CameraManager: NSObject, ObservableObject {
                 endBurstEarly(reason: BurstEndReason.saveStalled, message: "Saving stalled: ending burst")
                 return
             }
-            sessionQueue.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.scheduleNextCapture() }
+            sessionQueue.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.scheduleNextCapture(token: token) }
             return
         }
         if nextSequenceIndex < plannedFrames.count, pendingCaptureIDs.isEmpty {
@@ -971,7 +1034,7 @@ final class CameraManager: NSObject, ObservableObject {
             case .cooldown(let seconds):
                 NSLog("CameraManager: thermal state %@ after %d frames: cooling down %.0f s", String(describing: level), framesReceived, seconds)
                 DispatchQueue.main.async { self.burstProgress = "Device warm: cooling down…" }
-                sessionQueue.asyncAfter(deadline: .now() + seconds) { [weak self] in self?.scheduleNextCapture() }
+                sessionQueue.asyncAfter(deadline: .now() + seconds) { [weak self] in self?.scheduleNextCapture(token: token) }
                 return
             case .stop:
                 thermalAtStop = CaptureDiagnostics.thermalDescription(ProcessInfo.processInfo.thermalState)
@@ -989,10 +1052,10 @@ final class CameraManager: NSObject, ObservableObject {
         }
         if chunkDelay > 0 {
             sessionQueue.asyncAfter(deadline: .now() + chunkDelay) { [weak self] in
-                self?.captureNextPhoto()
+                self?.captureNextPhoto(token: token)
             }
         } else {
-            captureNextPhoto()
+            captureNextPhoto(token: token)
         }
     }
 
@@ -1071,6 +1134,7 @@ final class CameraManager: NSObject, ObservableObject {
                 }
             }
             self.isCapturingBurst = false
+            self.ownership.end()
             self.isFinishing = false
             self.stopReason = nil
             self.plannedFrames.removeAll()
@@ -1164,6 +1228,7 @@ final class CameraManager: NSObject, ObservableObject {
         let dir = burstDirectory
         let uuid = manifest?.burstID
         isCapturingBurst = false
+        ownership.end()
         isFinishing = false
         stopReason = nil
         setMeteringPaused(false)
@@ -1427,7 +1492,11 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
                      error: Error?) {
         if let e = error {
             DispatchQueue.main.async { self.lastError = e }
-            sessionQueue.async { self.cancelCurrentBurst() }
+            let captureID = photo.resolvedSettings.uniqueID
+            sessionQueue.async {
+                self.isCapturingDarkFrame = false
+                self.cancelBurstIfOwned(captureID: captureID)
+            }
             return
         }
 
@@ -1478,10 +1547,13 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
         let lens = device.map { Double($0.lensPosition) }
 
         sessionQueue.async {
-            guard let burstID = self.activeBurstObjectID,
+            // Photo of a burst that was stopped (its pending map was cleared) or of a frame the watchdog gave up
+            // on: discarded. Only a capture the running burst is waiting for is saved, into that burst.
+            guard let pending = self.pendingCaptureIDs[captureID], self.ownership.owns(pending.token),
+                  let burstID = self.activeBurstObjectID,
                   let dir = self.burstDirectory,
-                  let burstUUID = self.manifest?.burstID,
-                  let sequenceIndex = self.pendingCaptureIDs[captureID] else { return }
+                  let burstUUID = self.manifest?.burstID else { return }
+            let sequenceIndex = pending.index
             self.framesReceived += 1
             self.stalledFrames = 0
             let plan = sequenceIndex < self.plannedFrames.count
@@ -1527,22 +1599,33 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
         if let e = error {
             DispatchQueue.main.async { self.lastError = e }
-            sessionQueue.async { self.cancelCurrentBurst() }
+            let captureID = resolvedSettings.uniqueID
+            sessionQueue.async { self.cancelBurstIfOwned(captureID: captureID) }
             return
         }
         sessionQueue.async {
-            // A frame the watchdog already skipped must not schedule a second next capture.
-            guard self.isCapturingBurst,
-                  self.pendingCaptureIDs.removeValue(forKey: resolvedSettings.uniqueID) != nil else { return }
+            // A frame the watchdog already skipped, or one of a stopped burst, must not schedule a next capture.
+            guard let pending = self.pendingCaptureIDs[resolvedSettings.uniqueID], self.ownership.owns(pending.token) else { return }
+            self.pendingCaptureIDs.removeValue(forKey: resolvedSettings.uniqueID)
+            let token = pending.token
             self.framesResolved += 1
             if self.pendingCaptureIDs.isEmpty {
                 if self.nextSequenceIndex >= self.plannedFrames.count {
                     self.finishBurstIfNeeded()
                 } else {
-                    self.scheduleNextCapture()
+                    self.scheduleNextCapture(token: token)
                 }
             }
         }
+    }
+
+    /// An error of a capture cancels only the burst that is waiting for that capture. sessionQueue.
+    private func cancelBurstIfOwned(captureID: Int64) {
+        guard CaptureErrorAttribution.shouldCancelBurst(pending: pendingCaptureIDs[captureID], ownership: ownership) else {
+            NSLog("CameraManager: error for capture %lld ignored (not part of the running burst)", captureID)
+            return
+        }
+        cancelCurrentBurst()
     }
 }
 
@@ -1593,6 +1676,10 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
                                                    whiteCode: videoRange ? 235 : 255,
                                                    iso: iso, shutter: shutter, timestamp: now) else { return }
         meterLock.lock()
+        if let device = videoDeviceInput?.device, !device.isAdjustingFocus, device.focusMode != .locked {
+            lastSettledLens = device.lensPosition
+            lastSettledLensAt = now
+        }
         let refresh = !meteringPaused && now - lastPlanRefreshTime >= Self.planRefreshInterval
         if !meteringPaused { latestPreviewStats = stats }
         if refresh { lastPlanRefreshTime = now }

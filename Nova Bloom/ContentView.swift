@@ -157,6 +157,10 @@ struct ContentView: View {
                                                                set: { if !$0 { cameraManager.storageAlert = nil } }),
                    actions: { Button("OK", role: .cancel) {} },
                    message: { Text(cameraManager.storageAlert ?? "") })
+            .alert("Can't start", isPresented: Binding(get: { cameraManager.startNotice != nil },
+                                                        set: { if !$0 { cameraManager.startNotice = nil } }),
+                   actions: { Button("OK", role: .cancel) {} },
+                   message: { Text(cameraManager.startNotice ?? "") })
             .navigationBarHidden(true)
         }
     }

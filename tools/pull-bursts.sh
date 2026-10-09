@@ -66,6 +66,8 @@ burst_status() {  # burst_status <local dir>: prints a one-line verdict; returns
     if [[ "$mstatus" == capturing ]]; then
       echo "warning: manifest status is 'capturing': burst may be in progress" >&2
     fi
+    # With raw_removed.json the sidecar is the proof that the frame existed, so count sidecars instead of raws.
+    (( removed )) && n=$sidecars
     echo "$n of ${expected:-?} frames$suffix"
     if [[ "$expected" == <-> ]] && (( n == expected )); then return 0; fi
     return 1
