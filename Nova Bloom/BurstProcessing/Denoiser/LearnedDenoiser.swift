@@ -27,6 +27,73 @@
 
 import Foundation
 import Metal
+import os
+
+// MARK: - Metrics
+
+/// On-device cost of one `LearnedDenoiser.denoise` pass: latency, GPU time, throughput and memory.
+/// Each pass emits os_signpost intervals ("LearnedDenoise", "DenoiseTile") for Instruments, logs one
+/// `denoiser-metrics` line (NSLog) and appends a JSON line to `Documents/denoiser_metrics.jsonl`.
+struct DenoiserMetrics: Codable {
+    var timestamp: Date
+    var width: Int, height: Int
+    var tiles: Int
+    var wallSeconds: Double
+    /// Sum of (gpuEndTime - gpuStartTime) over every command buffer of the pass.
+    var gpuSeconds: Double
+    /// CPU-side per-tile median-sigma gather and sort, summed.
+    var cpuMedianSeconds: Double
+    var tileWallMin: Double, tileWallMedian: Double, tileWallMax: Double
+    var tileGPUMedian: Double
+    var megapixelsPerSecond: Double
+    /// Process footprint (phys_footprint, MB) before / after / highest sampled between tiles.
+    var footprintBeforeMB: Double, footprintAfterMB: Double, footprintPeakMB: Double
+    /// MTLDevice.currentAllocatedSize (MB) before / after / highest sampled.
+    var gpuAllocBeforeMB: Double, gpuAllocAfterMB: Double, gpuAllocPeakMB: Double
+    var outputTextureMB: Double
+    var thermalState: String
+    var lowPowerMode: Bool
+    var device: String
+
+    static func footprintMB() -> Double {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let kr = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count) }
+        }
+        return kr == KERN_SUCCESS ? Double(info.phys_footprint) / 1_048_576 : 0
+    }
+
+    static func thermalName(_ s: ProcessInfo.ThermalState) -> String {
+        switch s {
+        case .nominal: return "nominal"
+        case .fair: return "fair"
+        case .serious: return "serious"
+        case .critical: return "critical"
+        @unknown default: return "unknown"
+        }
+    }
+
+    func emit() {
+        let f = { (v: Double) in String(format: "%.1f", v) }
+        NSLog("denoiser-metrics: %dx%d, %d tiles, wall %.3f s (gpu %.3f s, cpu median %.3f s), tile wall min/med/max %.0f/%.0f/%.0f ms, tile gpu med %.0f ms, %.1f MP/s, footprint %@ -> %@ MB (peak %@), gpu alloc %@ -> %@ MB (peak %@), thermal %@%@",
+              width, height, tiles, wallSeconds, gpuSeconds, cpuMedianSeconds,
+              tileWallMin * 1000, tileWallMedian * 1000, tileWallMax * 1000, tileGPUMedian * 1000, megapixelsPerSecond,
+              f(footprintBeforeMB), f(footprintAfterMB), f(footprintPeakMB), f(gpuAllocBeforeMB), f(gpuAllocAfterMB), f(gpuAllocPeakMB),
+              thermalState, lowPowerMode ? " (low power)" : "")
+        guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+        let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
+        guard var line = try? enc.encode(self) else { return }
+        line.append(0x0A)
+        let url = docs.appendingPathComponent("denoiser_metrics.jsonl")
+        if let h = try? FileHandle(forWritingTo: url) {
+            defer { try? h.close() }
+            _ = try? h.seekToEnd(); try? h.write(contentsOf: line)
+        } else {
+            try? line.write(to: url)
+        }
+    }
+}
 
 // MARK: - Weights
 
@@ -270,6 +337,16 @@ final class LearnedDenoiser {
     /// Denoises the RGBA working texture (a = luma sigma) and returns a new texture of the same size and format.
     func denoise(_ src: MTLTexture) async throws -> MTLTexture {
         let w = src.width, h = src.height
+        let signposter = OSSignposter(subsystem: "com.abhititty.Nova-Bloom", category: "BurstProcessing")
+        let passState = signposter.beginInterval("LearnedDenoise")
+        defer { signposter.endInterval("LearnedDenoise", passState) }
+        let passStart = CFAbsoluteTimeGetCurrent()
+        let footprintBefore = DenoiserMetrics.footprintMB()
+        let gpuAllocBefore = Double(ctx.device.currentAllocatedSize) / 1_048_576
+        var footprintPeak = footprintBefore, gpuAllocPeak = gpuAllocBefore
+        var gpuSeconds = 0.0, cpuMedianSeconds = 0.0
+        var tileWalls: [Double] = [], tileGPUs: [Double] = []
+        func gpuTime(_ cb: MTLCommandBuffer) -> Double { max(cb.gpuEndTime - cb.gpuStartTime, 0) }
         guard let dst = ctx.makeTexture(width: w, height: h, format: src.pixelFormat) else { throw error("Cannot allocate output") }
 
         // Sub-sampled sigma grid for the per-tile median.
@@ -284,6 +361,7 @@ final class LearnedDenoiser {
         e0.dispatchThreads(MTLSize(width: gw, height: gh, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 8, depth: 1))
         e0.endEncoding()
         try await ctx.run(cb0)
+        gpuSeconds += gpuTime(cb0)
         let alpha = Array(UnsafeBufferPointer(start: grid.contents().assumingMemoryBound(to: Float.self), count: gw * gh))
 
         let T = Self.tile, H = Self.halo, C = Self.coreSize
@@ -294,6 +372,7 @@ final class LearnedDenoiser {
             for cx in stride(from: 0, to: w, by: C) {
                 let ox = cx - H, oy = cy - H
                 // Median sigma over the tile (clamped to the image), lower median like torch.median.
+                let cpuStart = CFAbsoluteTimeGetCurrent()
                 var samples: [Float] = []
                 samples.reserveCapacity((T / step + 1) * (T / step + 1))
                 for gy in max(0, oy / step)...min(gh - 1, max(0, (oy + T - 1) / step)) {
@@ -302,6 +381,7 @@ final class LearnedDenoiser {
                 samples.sort()
                 let sg = max(samples.isEmpty ? 1e-6 : samples[(samples.count - 1) / 2], 1e-6)
                 minS = min(minS, sg); maxS = max(maxS, sg)
+                cpuMedianSeconds += CFAbsoluteTimeGetCurrent() - cpuStart
                 var tp = DNTileParams(org: SIMD4(Int32(ox), Int32(oy), Int32(w), Int32(h)),
                                       core: SIMD4(Int32(cx), Int32(cy), Int32(min(C, w - cx)), Int32(min(C, h - cy))),
                                       norm: SIMD4(1 / sg, weights.inScale, weights.inClamp, sg),
@@ -329,9 +409,29 @@ final class LearnedDenoiser {
                 enc.dispatchThreads(MTLSize(width: Int(tp.core.z), height: Int(tp.core.w), depth: 1),
                                     threadsPerThreadgroup: MTLSize(width: 16, height: 8, depth: 1))
                 enc.endEncoding()
+                let tileState = signposter.beginInterval("DenoiseTile")
+                let tileStart = CFAbsoluteTimeGetCurrent()
                 try await ctx.run(cb)
+                tileWalls.append(CFAbsoluteTimeGetCurrent() - tileStart)
+                signposter.endInterval("DenoiseTile", tileState)
+                tileGPUs.append(gpuTime(cb)); gpuSeconds += gpuTime(cb)
+                footprintPeak = max(footprintPeak, DenoiserMetrics.footprintMB())
+                gpuAllocPeak = max(gpuAllocPeak, Double(ctx.device.currentAllocatedSize) / 1_048_576)
             }
         }
+        let wall = CFAbsoluteTimeGetCurrent() - passStart
+        func median(_ a: [Double]) -> Double { a.isEmpty ? 0 : a.sorted()[(a.count - 1) / 2] }
+        let footprintAfter = DenoiserMetrics.footprintMB()
+        DenoiserMetrics(timestamp: Date(), width: w, height: h, tiles: tileWalls.count, wallSeconds: wall,
+                        gpuSeconds: gpuSeconds, cpuMedianSeconds: cpuMedianSeconds,
+                        tileWallMin: tileWalls.min() ?? 0, tileWallMedian: median(tileWalls), tileWallMax: tileWalls.max() ?? 0,
+                        tileGPUMedian: median(tileGPUs),
+                        megapixelsPerSecond: wall > 0 ? Double(w * h) / 1e6 / wall : 0,
+                        footprintBeforeMB: footprintBefore, footprintAfterMB: footprintAfter, footprintPeakMB: max(footprintPeak, footprintAfter),
+                        gpuAllocBeforeMB: gpuAllocBefore, gpuAllocAfterMB: Double(ctx.device.currentAllocatedSize) / 1_048_576,
+                        gpuAllocPeakMB: gpuAllocPeak, outputTextureMB: Double(dst.allocatedSize) / 1_048_576,
+                        thermalState: DenoiserMetrics.thermalName(ProcessInfo.processInfo.thermalState),
+                        lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled, device: ctx.device.name).emit()
         if debug {
             print(String(format: "learned denoiser: %dx%d, tile sigma %.5f...%.5f, %.2f s", w, h, minS, maxS, Date().timeIntervalSince(t0)))
         }
