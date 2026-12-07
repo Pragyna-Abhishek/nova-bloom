@@ -32,7 +32,7 @@ import os
 // MARK: - Metrics
 
 /// On-device cost of one `LearnedDenoiser.denoise` pass: latency, GPU time, throughput and memory.
-/// Each pass emits os_signpost intervals ("LearnedDenoise", "DenoiseTile") for Instruments, logs one
+/// Each pass emits os_signpost intervals ("LearnedDenoise", "DenoiseTiles") for Instruments, logs one
 /// `denoiser-metrics` line (NSLog) and appends a JSON line to `Documents/denoiser_metrics.jsonl`.
 struct DenoiserMetrics: Codable {
     var timestamp: Date
@@ -41,12 +41,15 @@ struct DenoiserMetrics: Codable {
     var wallSeconds: Double
     /// Sum of (gpuEndTime - gpuStartTime) over every command buffer of the pass.
     var gpuSeconds: Double
-    /// CPU-side per-tile median-sigma gather and sort, summed.
+    /// CPU-side per-tile median-sigma selection for all tiles (done up front, in parallel: wall time of that phase).
     var cpuMedianSeconds: Double
+    /// Tiles are encoded into a few command buffers that run back to back, so per-tile times cannot be
+    /// measured: min / median / max are all the average (tile-phase wall / tiles) and tileGPUMedian is
+    /// the summed tile-batch GPU time / tiles.
     var tileWallMin: Double, tileWallMedian: Double, tileWallMax: Double
     var tileGPUMedian: Double
     var megapixelsPerSecond: Double
-    /// Process footprint (phys_footprint, MB) before / after / highest sampled between tiles.
+    /// Process footprint (phys_footprint, MB) before / after / highest sampled (after the tile batches).
     var footprintBeforeMB: Double, footprintAfterMB: Double, footprintPeakMB: Double
     /// MTLDevice.currentAllocatedSize (MB) before / after / highest sampled.
     var gpuAllocBeforeMB: Double, gpuAllocAfterMB: Double, gpuAllocPeakMB: Double
@@ -277,6 +280,8 @@ final class LearnedDenoiser {
     static let tile = 512
     static let halo = 48
     static var coreSize: Int { tile - 2 * halo }
+    /// Tiles per command buffer: ~20 ms of GPU each on an iPhone 16 Pro, so ~0.4 s per buffer.
+    static let tilesPerCommandBuffer = 20
 
     private let ctx: MetalContext
     let weights: DenoiserWeights
@@ -313,6 +318,25 @@ final class LearnedDenoiser {
         bufIn = i; bufA1 = a1; bufA = a; bufB1 = b1; bufB = b; bufC1 = c1; bufC = c; bufD = d; bufOut = o
     }
 
+    /// Lower median (element (n-1)/2 of the sorted order, like torch.median) by quickselect; reorders `a`.
+    static func lowerMedian(_ a: inout [Float]) -> Float {
+        let k = (a.count - 1) / 2
+        return a.withUnsafeMutableBufferPointer { p -> Float in
+            var lo = 0, hi = p.count - 1
+            while lo < hi {
+                let pivot = p[(lo + hi) >> 1]
+                var i = lo, j = hi
+                while i <= j {
+                    while p[i] < pivot { i += 1 }
+                    while p[j] > pivot { j -= 1 }
+                    if i <= j { p.swapAt(i, j); i += 1; j -= 1 }
+                }
+                if k <= j { hi = j } else if k >= i { lo = i } else { break }
+            }
+            return p[k]
+        }
+    }
+
     private func error(_ m: String) -> NSError { NSError(domain: "LearnedDenoiser", code: -1, userInfo: [NSLocalizedDescriptionKey: m]) }
 
     private func encodeConv(_ enc: MTLComputeCommandEncoder, layer li: Int, a: MTLBuffer, cinA: Int, b: MTLBuffer?, cinB: Int,
@@ -345,7 +369,6 @@ final class LearnedDenoiser {
         let gpuAllocBefore = Double(ctx.device.currentAllocatedSize) / 1_048_576
         var footprintPeak = footprintBefore, gpuAllocPeak = gpuAllocBefore
         var gpuSeconds = 0.0, cpuMedianSeconds = 0.0
-        var tileWalls: [Double] = [], tileGPUs: [Double] = []
         func gpuTime(_ cb: MTLCommandBuffer) -> Double { max(cb.gpuEndTime - cb.gpuStartTime, 0) }
         guard let dst = ctx.makeTexture(width: w, height: h, format: src.pixelFormat) else { throw error("Cannot allocate output") }
 
@@ -367,32 +390,48 @@ final class LearnedDenoiser {
         let T = Self.tile, H = Self.halo, C = Self.coreSize
         let debug = ProcessInfo.processInfo.environment["NOVA_DEBUG"] != nil
         let t0 = Date()
-        var minS = Float.infinity, maxS: Float = 0
-        for cy in stride(from: 0, to: h, by: C) {
-            for cx in stride(from: 0, to: w, by: C) {
-                let ox = cx - H, oy = cy - H
-                // Median sigma over the tile (clamped to the image), lower median like torch.median.
-                let cpuStart = CFAbsoluteTimeGetCurrent()
+
+        // Tile origins in raster order, then every tile's median sigma up front (in parallel). Each is the
+        // exact lower median of the same samples a full sort would use, so the output does not change.
+        var cores: [(x: Int, y: Int)] = []
+        for cy in stride(from: 0, to: h, by: C) { for cx in stride(from: 0, to: w, by: C) { cores.append((cx, cy)) } }
+        var sigmas = [Float](repeating: 1e-6, count: cores.count)
+        let cpuStart = CFAbsoluteTimeGetCurrent()
+        sigmas.withUnsafeMutableBufferPointer { out in
+            let outp = out.baseAddress!
+            DispatchQueue.concurrentPerform(iterations: cores.count) { i in
+                let ox = cores[i].x - H, oy = cores[i].y - H
                 var samples: [Float] = []
-                samples.reserveCapacity((T / step + 1) * (T / step + 1))
+                samples.reserveCapacity((T / step + 2) * (T / step + 2))
                 for gy in max(0, oy / step)...min(gh - 1, max(0, (oy + T - 1) / step)) {
                     for gx in max(0, ox / step)...min(gw - 1, max(0, (ox + T - 1) / step)) { samples.append(alpha[gy * gw + gx]) }
                 }
-                samples.sort()
-                let sg = max(samples.isEmpty ? 1e-6 : samples[(samples.count - 1) / 2], 1e-6)
-                minS = min(minS, sg); maxS = max(maxS, sg)
-                cpuMedianSeconds += CFAbsoluteTimeGetCurrent() - cpuStart
-                var tp = DNTileParams(org: SIMD4(Int32(ox), Int32(oy), Int32(w), Int32(h)),
+                outp[i] = max(samples.isEmpty ? 1e-6 : Self.lowerMedian(&samples), 1e-6)
+            }
+        }
+        cpuMedianSeconds = CFAbsoluteTimeGetCurrent() - cpuStart
+        let minS = sigmas.min() ?? 0, maxS = sigmas.max() ?? 0
+
+        // Tiles only read `src` and write their own core region of `dst`, so they are independent; they share
+        // the scratch buffers, which the serial queue and the in-order encoder keep apart. Tiles go into a few
+        // command buffers rather than one, so no buffer runs long enough to risk the GPU watchdog on a
+        // throttled device; all are enqueued before any is committed, so the GPU never waits on the CPU.
+        let hw = T / 2, qw = T / 4, ew = T / 8
+        let c0 = weights.c0, c1 = weights.c1, c2 = weights.c2
+        let gatherPSO = try ctx.pipeline(named: "dn_gather"), scatterPSO = try ctx.pipeline(named: "dn_scatter")
+        var batches: [MTLCommandBuffer] = []
+        for first in stride(from: 0, to: cores.count, by: Self.tilesPerCommandBuffer) {
+            guard let cb = ctx.queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else { throw error("No encoder") }
+            for i in first..<min(first + Self.tilesPerCommandBuffer, cores.count) {
+                let cx = cores[i].x, cy = cores[i].y, sg = sigmas[i]
+                var tp = DNTileParams(org: SIMD4(Int32(cx - H), Int32(cy - H), Int32(w), Int32(h)),
                                       core: SIMD4(Int32(cx), Int32(cy), Int32(min(C, w - cx)), Int32(min(C, h - cy))),
                                       norm: SIMD4(1 / sg, weights.inScale, weights.inClamp, sg),
                                       tile: SIMD4(Int32(T), 0, 0, 0))
-                guard let cb = ctx.queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else { throw error("No encoder") }
-                let hw = T / 2, qw = T / 4, ew = T / 8
-                enc.setComputePipelineState(try ctx.pipeline(named: "dn_gather"))
+                enc.setComputePipelineState(gatherPSO)
                 enc.setTexture(src, index: 0); enc.setBuffer(bufIn, offset: 0, index: 0)
                 enc.setBytes(&tp, length: MemoryLayout<DNTileParams>.size, index: 1)
                 enc.dispatchThreads(MTLSize(width: hw, height: hw, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 8, depth: 1))
-                let c0 = weights.c0, c1 = weights.c1, c2 = weights.c2
                 try encodeConv(enc, layer: 0, a: bufIn, cinA: 16, b: nil, cinB: 0, inW: hw, inH: hw, out: bufA1, relu: true, upsampleA: false)
                 try encodeConv(enc, layer: 1, a: bufA1, cinA: c0, b: nil, cinB: 0, inW: hw, inH: hw, out: bufA, relu: true, upsampleA: false)
                 try encodeConv(enc, layer: 2, a: bufA, cinA: c0, b: nil, cinB: 0, inW: hw, inH: hw, out: bufB1, relu: true, upsampleA: false)
@@ -402,30 +441,37 @@ final class LearnedDenoiser {
                 try encodeConv(enc, layer: 6, a: bufC, cinA: c2, b: bufB, cinB: c1, inW: qw, inH: qw, out: bufD, relu: true, upsampleA: true)
                 try encodeConv(enc, layer: 7, a: bufD, cinA: c1, b: bufA, cinB: c0, inW: hw, inH: hw, out: bufA1, relu: true, upsampleA: true)
                 try encodeConv(enc, layer: 8, a: bufA1, cinA: c0, b: nil, cinB: 0, inW: hw, inH: hw, out: bufOut, relu: false, upsampleA: false)
-                enc.setComputePipelineState(try ctx.pipeline(named: "dn_scatter"))
+                enc.setComputePipelineState(scatterPSO)
                 enc.setTexture(src, index: 0); enc.setTexture(dst, index: 1)
                 enc.setBuffer(bufOut, offset: 0, index: 0)
                 enc.setBytes(&tp, length: MemoryLayout<DNTileParams>.size, index: 1)
                 enc.dispatchThreads(MTLSize(width: Int(tp.core.z), height: Int(tp.core.w), depth: 1),
                                     threadsPerThreadgroup: MTLSize(width: 16, height: 8, depth: 1))
-                enc.endEncoding()
-                let tileState = signposter.beginInterval("DenoiseTile")
-                let tileStart = CFAbsoluteTimeGetCurrent()
-                try await ctx.run(cb)
-                tileWalls.append(CFAbsoluteTimeGetCurrent() - tileStart)
-                signposter.endInterval("DenoiseTile", tileState)
-                tileGPUs.append(gpuTime(cb)); gpuSeconds += gpuTime(cb)
-                footprintPeak = max(footprintPeak, DenoiserMetrics.footprintMB())
-                gpuAllocPeak = max(gpuAllocPeak, Double(ctx.device.currentAllocatedSize) / 1_048_576)
             }
+            enc.endEncoding()
+            cb.enqueue()   // fixes the execution order before any buffer is committed
+            batches.append(cb)
         }
+        let tilesState = signposter.beginInterval("DenoiseTiles")
+        let tilesStart = CFAbsoluteTimeGetCurrent()
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for cb in batches { group.addTask { try await self.ctx.run(cb) } }
+            try await group.waitForAll()
+        }
+        let tilesWall = CFAbsoluteTimeGetCurrent() - tilesStart
+        signposter.endInterval("DenoiseTiles", tilesState)
+        let tilesGPU = batches.reduce(0.0) { $0 + gpuTime($1) }
+        gpuSeconds += tilesGPU
+        footprintPeak = max(footprintPeak, DenoiserMetrics.footprintMB())
+        gpuAllocPeak = max(gpuAllocPeak, Double(ctx.device.currentAllocatedSize) / 1_048_576)
+        // Per-tile times are not observable inside a batch: report the averages.
+        let tileWallAvg = tilesWall / Double(max(cores.count, 1)), tileGPUAvg = tilesGPU / Double(max(cores.count, 1))
         let wall = CFAbsoluteTimeGetCurrent() - passStart
-        func median(_ a: [Double]) -> Double { a.isEmpty ? 0 : a.sorted()[(a.count - 1) / 2] }
         let footprintAfter = DenoiserMetrics.footprintMB()
-        DenoiserMetrics(timestamp: Date(), width: w, height: h, tiles: tileWalls.count, wallSeconds: wall,
+        DenoiserMetrics(timestamp: Date(), width: w, height: h, tiles: cores.count, wallSeconds: wall,
                         gpuSeconds: gpuSeconds, cpuMedianSeconds: cpuMedianSeconds,
-                        tileWallMin: tileWalls.min() ?? 0, tileWallMedian: median(tileWalls), tileWallMax: tileWalls.max() ?? 0,
-                        tileGPUMedian: median(tileGPUs),
+                        tileWallMin: tileWallAvg, tileWallMedian: tileWallAvg, tileWallMax: tileWallAvg,
+                        tileGPUMedian: tileGPUAvg,
                         megapixelsPerSecond: wall > 0 ? Double(w * h) / 1e6 / wall : 0,
                         footprintBeforeMB: footprintBefore, footprintAfterMB: footprintAfter, footprintPeakMB: max(footprintPeak, footprintAfter),
                         gpuAllocBeforeMB: gpuAllocBefore, gpuAllocAfterMB: Double(ctx.device.currentAllocatedSize) / 1_048_576,
