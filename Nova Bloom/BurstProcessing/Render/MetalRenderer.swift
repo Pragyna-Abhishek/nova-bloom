@@ -116,7 +116,7 @@ final class MetalRenderer {
         return next
     }
 
-    private func chromaNoise(_ work: MTLTexture, w: Int, h: Int, strength: Float) async throws -> MTLTexture {
+    private func chromaNoise(_ work: MTLTexture, w: Int, h: Int, strength: Float, overshrink: Float) async throws -> MTLTexture {
         let B = ChromaNoise.block
         let lw = (w + B - 1) / B, lh = (h + B - 1) / B
         var lp = RDLowLightParams(mix: SIMD4(strength, 0, 0, 0), chromaOff: .zero, misc: .zero,
@@ -128,7 +128,7 @@ final class MetalRenderer {
         raw.withUnsafeMutableBytes {
             rawTex.getBytes($0.baseAddress!, bytesPerRow: lw * 16, from: MTLRegionMake2D(0, 0, lw, lh), mipmapLevel: 0)
         }
-        let a = ChromaNoiseCPU.analyse(low: raw, lw: lw, lh: lh, strength: strength)
+        let a = ChromaNoiseCPU.analyse(low: raw, lw: lw, lh: lh, strength: strength, overshrink: overshrink)
         lp.mix.y = a.evidenceFloor
         if ProcessInfo.processInfo.environment["NOVA_DEBUG"] != nil {
             print(String(format: "chroma noise s=%.2f band factors %@", strength,
@@ -171,7 +171,7 @@ final class MetalRenderer {
         }
         // Moderately dark: coarse colour blotches (ChromaNoise.swift).
         if rp.chromaNoise > 0.001 {
-            work = try await chromaNoise(work, w: w, h: h, strength: rp.chromaNoise)
+            work = try await chromaNoise(work, w: w, h: h, strength: rp.chromaNoise, overshrink: rp.chromaOvershrink)
         }
 
         // Experimental learned denoiser: replaces the strong classic stages (which then run lighter).

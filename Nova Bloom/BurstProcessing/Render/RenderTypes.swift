@@ -125,6 +125,8 @@ struct RenderParams {
     var exposureEV: Float = 0
     /// Coarse chroma-noise stage strength (0 = off; see ChromaNoise).
     var chromaNoise: Float = 0
+    /// Over-shrink factor of the coarse chroma stage (`ChromaNoiseCPU.overshrink`, more at low-light strength).
+    var chromaOvershrink: Float = ChromaNoiseCPU.overshrink
     /// Noise floor in exposed linear units; the tone black point is at least this (0 = off, see TonePlanner.blackPoint).
     var blackFloor: Float = 0
     /// Night-look weight 0...1 (`RenderPlan.lowKey`), see `applyLowKey`.

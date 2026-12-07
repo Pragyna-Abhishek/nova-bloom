@@ -66,12 +66,14 @@ enum ChromaNoiseCPU {
     static let maxLevels = 4
     /// Multiples of the band's noise power shrunk away at strength 1.
     static let overshrink: Float = 3
+    /// Extra over-shrink at low-light strength 1 (hopeless-SNR stacks: the blotch noise is far above the prediction).
+    static let lowLightOvershrink: Float = 5
     /// Radius (blocks) of the neighbourhood used for the shadow-fade evidence.
     static let evidenceRadius = 2
     static let factorRange: ClosedRange<Float> = 0.5...6
 
     /// `low`: interleaved (Y, C1, C2, rms alpha) 8x8 block means (`LowLightCPU.blockDown` / `rd_ll_down`).
-    static func analyse(low: [Float], lw: Int, lh: Int, strength: Float) -> ChromaNoiseAnalysis {
+    static func analyse(low: [Float], lw: Int, lh: Int, strength: Float, overshrink: Float = ChromaNoiseCPU.overshrink) -> ChromaNoiseAnalysis {
         let n = lw * lh
         var y = Plane(w: lw, h: lh, d: [Float](repeating: 0, count: n))
         var c1 = y, c2 = y, sig = y
@@ -198,10 +200,10 @@ enum ChromaNoiseCPU {
     }
 
     /// Whole stage on the CPU.
-    static func run(_ img: RGBAImage, strength: Float) -> RGBAImage {
+    static func run(_ img: RGBAImage, strength: Float, overshrink: Float = ChromaNoiseCPU.overshrink) -> RGBAImage {
         guard strength > 0.001 else { return img }
         let (raw, lw, lh) = LowLightCPU.blockDown(img)
-        let a = analyse(low: raw, lw: lw, lh: lh, strength: strength)
+        let a = analyse(low: raw, lw: lw, lh: lh, strength: strength, overshrink: overshrink)
         return apply(img, correction: a.correction, lw: lw, lh: lh, strength: strength, evidenceFloor: a.evidenceFloor)
     }
 }
