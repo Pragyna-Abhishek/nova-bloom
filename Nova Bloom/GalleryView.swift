@@ -98,6 +98,8 @@ struct BurstRow: View {
                 if let lux = scene?.approxLux {
                     badge(String(format: "%g lux", lux))
                 }
+                if session.captureMode == "diagnostics" { badge("Diagnostics") }
+                if session.captureMode == "calibration" { badge("Calibration") }
                 if let scene {
                     badge(scene.tripod ? "Tripod" : "Handheld")
                     if scene.hasMotion { badge("Motion") }

@@ -63,6 +63,20 @@ struct ContentView: View {
 
                     Spacer()
 
+                    if cameraManager.diagnosticsMode, !cameraManager.isBursting {
+                        Button(action: { cameraManager.diagnosticsMode = false }) {
+                            VStack(spacing: 2) {
+                                Text(DiagnosticsArming.badge)
+                                    .font(.subheadline.weight(.semibold))
+                                Text(DiagnosticsArming.badgeHint)
+                                    .font(.caption2)
+                            }
+                            .foregroundColor(.black)
+                            .padding(8)
+                            .background(Color.yellow)
+                            .cornerRadius(8)
+                        }
+                    }
                     if cameraManager.isBursting, let warning = cameraManager.exposureWarning {
                         Text(warning)
                             .font(.caption)
@@ -157,6 +171,10 @@ struct ContentView: View {
                                                                set: { if !$0 { cameraManager.storageAlert = nil } }),
                    actions: { Button("OK", role: .cancel) {} },
                    message: { Text(cameraManager.storageAlert ?? "") })
+            .alert("Diagnostics burst", isPresented: Binding(get: { cameraManager.completionNotice != nil },
+                                                             set: { if !$0 { cameraManager.completionNotice = nil } }),
+                   actions: { Button("OK", role: .cancel) {} },
+                   message: { Text(cameraManager.completionNotice ?? "") })
             .alert("Can't start", isPresented: Binding(get: { cameraManager.startNotice != nil },
                                                         set: { if !$0 { cameraManager.startNotice = nil } }),
                    actions: { Button("OK", role: .cancel) {} },

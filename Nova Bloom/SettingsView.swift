@@ -53,7 +53,7 @@ struct SettingsView: View {
                                 .foregroundColor(.secondary)
                         }
                     }
-                    Toggle("Diagnostics burst", isOn: $manager.diagnosticsMode)
+                    Toggle("Diagnostics burst (next shutter press)", isOn: $manager.diagnosticsMode)
                     if let summary = manager.lastManifestSummary {
                         Text("Last burst: \(summary)")
                             .font(.caption)

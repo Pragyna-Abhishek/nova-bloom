@@ -58,6 +58,13 @@ struct CaptureFrameRecord: Codable {
     /// "full", "sampled4" (Debug build) or "cfa-fallback". Optional: added later.
     var saveSeconds: Double?
     var rawCheck: String?
+    /// Seconds spent applying the requested exposure before this frame, how many times it was applied, and
+    /// whether the device reported it when the frame was taken (`ExposureSettle`). `recapture` is true for
+    /// a frame taken again after a wrong-exposure frame was discarded. Optional: added later.
+    var settleSeconds: Double?
+    var settleAttempts: Int?
+    var settleVerified: Bool?
+    var recapture: Bool?
 }
 
 /// Lifecycle of a burst folder, written to `manifest.json` (`BurstManifest.status`).
@@ -173,6 +180,9 @@ struct BurstManifest: Codable {
     /// thermal state read when the burst was ended for heat. Optional: added later.
     var thermalPausedSeconds: Double?
     var endThermalState: String?
+    /// Frames delivered with the wrong exposure (> 10% off) that were discarded and captured again.
+    /// Optional: added later.
+    var discardedFrames: [DiscardedFrameRecord]?
     /// Every format of every back camera (diagnostics bursts only). Optional: added later.
     var formatSurvey: [FormatSurveyEntry]?
 

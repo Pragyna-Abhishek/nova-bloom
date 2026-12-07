@@ -107,6 +107,10 @@ struct NightPlanRecord: Codable, Equatable {
     var exposureDeficitEV: Double
     var tripod: Bool
     var gyroRMS: Double?
+    /// Seconds the planner waited for gyro samples before planning (nil in older manifests), and whether it
+    /// had a shake estimate at all (false: no samples even after the wait, Auto planned handheld).
+    var gyroWaitSeconds: Double?
+    var gyroAvailable: Bool?
     var handheldShutterCap: Double?
     var totalExposureTargetSeconds: Double
     var maxFrames: Int

@@ -162,7 +162,10 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
     @Published private(set) var proRAWSupported = false
+    /// Armed from Settings (not persisted): the next shutter press takes a diagnostics burst, then it disarms.
+    /// ContentView shows a badge while armed; `completionNotice` confirms the saved burst.
     @Published var diagnosticsMode = false
+    @Published var completionNotice: String?
     @Published var startDelay: StartDelay = StartDelay.stored() {
         didSet { startDelay.save() }
     }
@@ -271,6 +274,15 @@ final class CameraManager: NSObject, ObservableObject {
     private var lastPlanRefreshTime: TimeInterval = 0
     private var meteringPaused = false
     private var gyroSamples: [(t: TimeInterval, w2: Double)] = []
+    private var gyroStartedAt: TimeInterval?
+    // Exposure settling / wrong-exposure recapture (sessionQueue), reset per burst.
+    private var settleByIndex: [Int: ExposureSettleInfo] = [:]
+    private var recapturesByIndex: [Int: Int] = [:]
+    private var burstRecaptures = 0
+    private var recapturingIDs: Set<Int64> = []
+    private var discardedFrames: [DiscardedFrameRecord] = []
+    /// How long the last burst start waited for gyro samples (night plan record).
+    private var gyroWaitSeconds: Double?
     private static let previewMeasureInterval = 0.5
     private static let planRefreshInterval = 2.0
 
@@ -432,6 +444,7 @@ final class CameraManager: NSObject, ObservableObject {
             startNotice = BurstStartDecision.busySaving
             return
         }
+        sessionQueue.async { self.ensureGyroRunning() }   // the countdown collects the samples the plan needs
         let seconds = startDelay.seconds(diagnostics: diagnosticsMode)
         guard seconds > 0 else { captureBurst(); return }
         countdownToken += 1
@@ -463,9 +476,11 @@ final class CameraManager: NSObject, ObservableObject {
     // MARK: - Capture burst
     func captureBurst() {
         sessionQueue.async {
-            // A refused start must not leave a calibration plan behind for the next, ordinary burst
-            // (but must not clear the plan of a calibration that is running).
-            if !self.startBurst(), !self.isCapturingBurst { self.calibrationPlan = nil }
+            self.startBurstWhenGyroReady {
+                // A refused start must not leave a calibration plan behind for the next, ordinary burst
+                // (but must not clear the plan of a calibration that is running).
+                if !self.startBurst(), !self.isCapturingBurst { self.calibrationPlan = nil }
+            }
         }
     }
 
@@ -687,6 +702,11 @@ final class CameraManager: NSObject, ObservableObject {
         burstStartTime = Date()
         lastPhotoTimestamp = nil
         recordsByIndex.removeAll()
+        settleByIndex.removeAll()
+        recapturesByIndex.removeAll()
+        burstRecaptures = 0
+        recapturingIDs.removeAll()
+        discardedFrames.removeAll()
         stalledFrames = 0
         framesReceived = 0
         framesResolved = 0
@@ -740,6 +760,8 @@ final class CameraManager: NSObject, ObservableObject {
             DispatchQueue.main.async { self.autoPlanDescription = text }
             manifestNote = text
             manifestNightPlan = night.record
+            manifestNightPlan?.gyroWaitSeconds = gyroWaitSeconds
+            manifestNightPlan?.gyroAvailable = night.record.gyroRMS != nil
             DispatchQueue.main.async { self.exposureWarning = nil }
             let long = FrameCapturePlan(evBias: 0, iso: night.iso, shutter: night.shutter, role: .long)
             var frames = Array(repeating: long, count: night.longFrames)
@@ -803,6 +825,7 @@ final class CameraManager: NSObject, ObservableObject {
     /// Recomputes the night plan summary for display without capturing (Settings / camera overlay).
     func refreshNightPlan() {
         sessionQueue.async {
+            self.ensureGyroRunning()
             guard !self.isCapturingBurst, self.autoNightPlan,
                   !self.manualISOEnabled, !self.manualShutterEnabled, !self.useCustomPlan else { return }
             guard let plan = self.computeNightPlan(maxFrames: self.burstCount) else { return }
@@ -819,6 +842,7 @@ final class CameraManager: NSObject, ObservableObject {
     // MARK: Gyro shake (for the handheld shutter cap)
     private func startGyroMonitoring() {
         guard motionManager.isGyroAvailable, !motionManager.isGyroActive else { return }
+        gyroStartedAt = ProcessInfo.processInfo.systemUptime
         motionManager.gyroUpdateInterval = 1.0 / 30.0
         motionManager.startGyroUpdates(to: motionQueue) { [weak self] data, _ in
             guard let self, let r = data?.rotationRate else { return }
@@ -840,16 +864,51 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     /// RMS angular rate (rad/s) over the second before the last 0.3 s, nil when there is no recent
-    /// gyro data. The newest 0.3 s is skipped so the jolt of tapping the shutter doesn't make a phone
-    /// resting on a surface look handheld.
+    /// gyro data (`GyroWindow.rms`). The newest 0.3 s is skipped so the jolt of tapping the shutter doesn't
+    /// make a phone resting on a surface look handheld.
     private func currentGyroRMS() -> Double? {
         meterLock.lock()
         defer { meterLock.unlock() }
-        guard let last = gyroSamples.last,
-              ProcessInfo.processInfo.systemUptime - last.t < 1.0 else { return nil }
-        let recent = gyroSamples.filter { last.t - $0.t >= 0.3 && last.t - $0.t <= 1.3 }
-        guard recent.count >= 10 else { return nil }
-        return (recent.reduce(0) { $0 + $1.w2 } / Double(recent.count)).squareRoot()
+        return GyroWindow.rms(samples: gyroSamples, now: ProcessInfo.processInfo.systemUptime)
+    }
+
+    /// Restarts the gyro stream when it is not running or has delivered nothing for 1.5 s. The shake estimate
+    /// must exist at plan time: 765DACD2 was planned handheld (no samples) on a phone lying still. Called
+    /// when the shutter is pressed (so the countdown collects samples), before planning, after a burst and
+    /// from the periodic plan refresh. Any queue.
+    private func ensureGyroRunning() {
+        guard motionManager.isGyroAvailable else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        meterLock.lock()
+        let age = gyroSamples.last.map { now - $0.t }
+        let since = gyroStartedAt.map { now - $0 }
+        meterLock.unlock()
+        if GyroWindow.needsRestart(isActive: motionManager.isGyroActive, sampleAge: age, secondsSinceStart: since) {
+            NSLog("CameraManager: gyro restarted (active %d, newest sample %@ s old)",
+                  motionManager.isGyroActive ? 1 : 0, age.map { String(format: "%.1f", $0) } ?? "none")
+            if motionManager.isGyroActive { motionManager.stopGyroUpdates() }
+            startGyroMonitoring()
+        }
+    }
+
+    /// Waits (up to `GyroWindow.maxWait`) for a shake estimate before an Auto-stability night plan, instead of
+    /// planning handheld for lack of samples. Runs on sessionQueue; `begin` then starts the burst.
+    private func startBurstWhenGyroReady(began: Date? = nil, begin: @escaping () -> Void) {
+        let usesGyro = !isCapturingBurst && calibrationPlan == nil && autoNightPlan && stabilityMode == .auto
+            && !manualISOEnabled && !manualShutterEnabled && !useCustomPlan
+        guard usesGyro else { gyroWaitSeconds = nil; begin(); return }
+        ensureGyroRunning()
+        let start = began ?? Date()
+        let waited = Date().timeIntervalSince(start)
+        switch GyroWindow.readiness(haveEstimate: currentGyroRMS() != nil, waited: waited) {
+        case .ready, .giveUp:
+            gyroWaitSeconds = waited
+            begin()
+        case .wait:
+            sessionQueue.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                self?.startBurstWhenGyroReady(began: start, begin: begin)
+            }
+        }
     }
 
     // MARK: Focus / white balance locks
@@ -936,18 +995,47 @@ final class CameraManager: NSObject, ObservableObject {
         let text = Self.progressText(frame: sequenceIndex + 1, of: plannedFrames.count, remainingSeconds: remaining)
         DispatchQueue.main.async { self.burstProgress = text }
 
-        // The exposure completion handler is not guaranteed to fire (seen at max ISO + 1 s), so it
-        // carries a deadline; the frame's EXIF still records what was actually used.
-        let exposureDeadline = plan.shutter * 4 + 2
-        applyExposure(plan: plan, completion: Self.once(after: exposureDeadline, on: sessionQueue) { [weak self] in
+        settleExposure(plan: plan, token: token, index: sequenceIndex, attempt: 0, began: Date())
+    }
+
+    /// The device-side exposure a plan entry will actually get (clamped to the active format).
+    private func expectedExposure(for plan: FrameCapturePlan) -> (iso: Double, shutter: Double) {
+        (clampISO(plan.iso), clampShutter(plan.shutter))
+    }
+
+    /// Applies the frame's exposure and takes the photo only once the device reports it (ExposureSettle).
+    /// The completion handler is not guaranteed to fire (seen at max ISO + 1 s) and can be late when the
+    /// preview AE sits at a long exposure, so it carries a deadline scaled by the exposure in force; at the
+    /// deadline (or on completion) the device's iso/duration are read back and the exposure is set again
+    /// when they do not match. The first frame of 765DACD2 was captured at the preview's 1 s / ISO 12500
+    /// because the old fixed 2.4 s deadline expired and the photo was taken regardless.
+    private func settleExposure(plan: FrameCapturePlan, token: Int, index: Int, attempt: Int, began: Date) {
+        guard ownership.owns(token) else { return }
+        let expected = expectedExposure(for: plan)
+        let current = videoDeviceInput?.device.exposureDuration.seconds ?? 0
+        let deadline = ExposureSettle.deadline(requestedShutter: expected.shutter, currentShutter: current)
+        applyExposure(plan: plan, completion: Self.once(after: deadline, on: sessionQueue) { [weak self] in
             guard let self else { return }
             self.sessionQueue.async {
                 // The exposure of a burst stopped meanwhile may complete late: it must not take a photo
                 // for (or start a second chain in) the burst that runs now.
                 guard self.ownership.owns(token) else { return }
+                let device = self.videoDeviceInput?.device
+                let ok = ExposureSettle.matches(requestedISO: expected.iso, requestedShutter: expected.shutter,
+                                                actualISO: device.map { Double($0.iso) },
+                                                actualShutter: device?.exposureDuration.seconds)
+                let outcome = ExposureSettle.afterApply(deviceMatches: ok, attempt: attempt)
+                if outcome == .reapply {
+                    NSLog("CameraManager: frame %d exposure not in effect (device %.0f / %.4f s, wanted %.0f / %.4f s): applying again",
+                          index, Double(device?.iso ?? 0), device?.exposureDuration.seconds ?? 0, expected.iso, expected.shutter)
+                    self.settleExposure(plan: plan, token: token, index: index, attempt: attempt + 1, began: began)
+                    return
+                }
+                self.settleByIndex[index] = ExposureSettleInfo(seconds: Date().timeIntervalSince(began),
+                                                               attempts: attempt + 1, verified: ok)
                 let settings = self.makePhotoSettings(allowProRAW: self.burstIsProRAW)
                 let id = settings.uniqueID
-                self.pendingCaptureIDs[id] = PendingCapture(token: token, index: sequenceIndex)
+                self.pendingCaptureIDs[id] = PendingCapture(token: token, index: index)
                 self.photoOutput.capturePhoto(with: settings, delegate: self)
                 self.armCaptureWatchdog(id: id, token: token, seconds: plan.shutter + Self.captureWatchdogSlack)
             }
@@ -1088,6 +1176,7 @@ final class CameraManager: NSObject, ObservableObject {
 
         let burstID = activeBurstObjectID
         let motionPayload = stopMotionLogging()
+        ensureGyroRunning()   // the next burst's plan needs shake samples right away
         // Capture is over: give the camera back at once (live auto exposure, shutter released). Only the
         // frame writes still run; the burst stays registered in FrameStore until they are done.
         restoreAutoModes()
@@ -1147,6 +1236,12 @@ final class CameraManager: NSObject, ObservableObject {
                 self.isBursting = false
                 self.isSavingBurst = false
                 self.burstProgress = ""
+                if isDiagnostic, !wasCalibration, usableFrames > 0 {
+                    // One-shot: confirm it was saved and disarm, so the next ordinary photo is not
+                    // silently another (unprocessed) diagnostics burst.
+                    self.completionNotice = DiagnosticsArming.savedMessage(frames: usableFrames, status: status)
+                    self.diagnosticsMode = false
+                }
                 if let uuid {
                     self.onBurstFinished?(FinishedBurst(id: uuid, status: status, frames: usableFrames,
                                                         isDiagnostic: isDiagnostic))
@@ -1200,6 +1295,7 @@ final class CameraManager: NSObject, ObservableObject {
         m.saveFailures = saveFailures > 0 ? saveFailures : nil
         m.thermalPausedSeconds = thermalPausedSeconds > 0 ? thermalPausedSeconds : nil
         m.endThermalState = thermalAtStop
+        m.discardedFrames = discardedFrames.isEmpty ? nil : discardedFrames
         let started = min(nextSequenceIndex, m.plannedFrames)
         m.failedFrames = final ? max(0, started - m.frames.count) + m.frames.filter { $0.errorDescription != nil }.count : 0
         m.mismatchedFrames = m.frames.filter { !$0.exposureMatchesRequest }.count
@@ -1554,14 +1650,38 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
                   let dir = self.burstDirectory,
                   let burstUUID = self.manifest?.burstID else { return }
             let sequenceIndex = pending.index
-            self.framesReceived += 1
-            self.stalledFrames = 0
             let plan = sequenceIndex < self.plannedFrames.count
                 ? self.plannedFrames[sequenceIndex]
                 : FrameCapturePlan(evBias: 0, iso: self.anchorISOValue, shutter: self.anchorShutterSeconds, role: .anchor)
+            // A frame whose EXIF exposure is > 10% off the request is discarded and taken again (bounded):
+            // a wrong-exposure frame would poison the merge's weights.
+            let expected = self.expectedExposure(for: plan)
+            // (A photo without EXIF exposure keys cannot be judged: it is kept, the sidecar flags it.)
+            let exposureOK = exifISO == nil || exifExposure == nil
+                || ExposureSettle.matches(requestedISO: expected.iso, requestedShutter: expected.shutter,
+                                          actualISO: exifISO, actualShutter: exifExposure)
+            let attempts = self.recapturesByIndex[sequenceIndex] ?? 0
+            let verdict = ExposureSettle.verdict(matches: exposureOK, frameRecaptures: attempts,
+                                                 burstRecaptures: self.burstRecaptures,
+                                                 stopping: self.stopReason != nil || self.isFinishing)
+            if verdict == .recapture {
+                NSLog("CameraManager: frame %d delivered at ISO %.0f / %.4f s, wanted %.0f / %.4f s: discarded, capturing again",
+                      sequenceIndex, exifISO ?? 0, exifExposure ?? 0, expected.iso, expected.shutter)
+                self.discardedFrames.append(DiscardedFrameRecord(index: sequenceIndex, requestedISO: plan.iso,
+                                                                 requestedShutter: plan.shutter,
+                                                                 actualISO: exifISO, actualExposure: exifExposure))
+                self.recapturesByIndex[sequenceIndex] = attempts + 1
+                self.burstRecaptures += 1
+                self.recapturingIDs.insert(captureID)   // the capture-complete callback must not count it as resolved
+                self.nextSequenceIndex = sequenceIndex  // the next capture takes this index again
+                self.writeManifest(status: .capturing)
+                return
+            }
+            self.framesReceived += 1
+            self.stalledFrames = 0
             let interval = self.lastPhotoTimestamp.map { timestamp - $0 }
             self.lastPhotoTimestamp = timestamp
-            let record = CaptureFrameRecord(
+            var record = CaptureFrameRecord(
                 index: sequenceIndex,
                 role: plan.role.rawValue,
                 requestedISO: plan.iso,
@@ -1585,6 +1705,12 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
                 dng: meta.dng,
                 exif: meta.exif,
                 errorDescription: nil)
+            if let settle = self.settleByIndex[sequenceIndex] {
+                record.settleSeconds = settle.seconds
+                record.settleAttempts = settle.attempts
+                record.settleVerified = settle.verified
+            }
+            if attempts > 0 { record.recapture = true }
             let tracker = self.saves
             let generation = self.burstGeneration
             tracker.begin()
@@ -1608,7 +1734,7 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             guard let pending = self.pendingCaptureIDs[resolvedSettings.uniqueID], self.ownership.owns(pending.token) else { return }
             self.pendingCaptureIDs.removeValue(forKey: resolvedSettings.uniqueID)
             let token = pending.token
-            self.framesResolved += 1
+            if self.recapturingIDs.remove(resolvedSettings.uniqueID) == nil { self.framesResolved += 1 }
             if self.pendingCaptureIDs.isEmpty {
                 if self.nextSequenceIndex >= self.plannedFrames.count {
                     self.finishBurstIfNeeded()
