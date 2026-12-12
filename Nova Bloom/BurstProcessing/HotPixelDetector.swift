@@ -19,8 +19,8 @@ import Foundation
 
 enum HotPixelDetector {
     /// Returns buffer indices (y * bufferWidth + x) of hot pixels.
-    static func detect(frames: [BayerBurstFrame], maxSamples: Int = 8,
-                       sigmas: Float = 6, maxNeighbourLift: Float = 0.2) -> [Int] {
+    static func detect(frames: [BayerBurstFrame], maxSamples: Int = 16,
+                       sigmas: Float = 4, maxNeighbourLift: Float = 0.2) -> [Int] {
         guard let first = frames.first, frames.count >= 3 else { return [] }
         let info = first.info
         let w = info.activeWidth, h = info.activeHeight, bw = info.bufferWidth

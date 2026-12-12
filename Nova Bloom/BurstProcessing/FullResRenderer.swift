@@ -45,6 +45,7 @@ enum FullResRenderer {
                             label: String,
                             superRes: SuperResResult? = nil) async throws -> FullResRenderOutput {
         let (plan, params) = try prepare(merged: merged, info: info, settings: settings)
+        let merged = despeckled(merged, plan: plan)
         var images: RenderedImages?
         if let ctx = MetalContext.shared {
             do {
@@ -66,8 +67,19 @@ enum FullResRenderer {
     static func renderCPU(merged: MergedCFA, info: BayerFrameInfo, settings: ProcessingSettings,
                           orientation: Int32, directory: URL, label: String) throws -> FullResRenderOutput {
         let (plan, params) = try prepare(merged: merged, info: info, settings: settings)
+        let merged = despeckled(merged, plan: plan)
         let images = RenderPipelineCPU.render(samples: merged.samples, variance: merged.variance, plan: plan, params: params)
         return try finalize(images, settings: settings, orientation: orientation, directory: directory, label: label)
+    }
+
+    /// Night look only (`plan.lowKey` > 0): bright scenes are untouched.
+    private static func despeckled(_ merged: MergedCFA, plan: RenderPlan) -> MergedCFA {
+        guard plan.lowKey > 0.001, ProcessInfo.processInfo.environment["NOVA_NO_SPECK"] == nil else { return merged }
+        let r = SpeckFilter.apply(samples: merged.samples, variance: merged.variance, width: merged.width, height: merged.height)
+        if ProcessInfo.processInfo.environment["NOVA_DEBUG"] != nil { print("speck filter: replaced \(r.replaced) samples") }
+        var m = merged
+        m.samples = r.samples
+        return m
     }
 
     private static func prepare(merged: MergedCFA, info: BayerFrameInfo,
@@ -96,8 +108,10 @@ enum FullResRenderer {
         // survive it (chroma blotch std 1.8 vs 1.1 for the stock Night shot of the same scene), so the coarse
         // stage also runs at full strength there, and shrinks harder as the low-light strength grows.
         params.chromaNoise = plan.chromaNoise * min(params.chromaStrength / 0.8, 1)
-        params.chromaOvershrink = ChromaNoiseCPU.overshrink + ChromaNoiseCPU.lowLightOvershrink * params.lowLight
+        params.chromaOvershrink = ChromaNoiseCPU.overshrink + ChromaNoiseCPU.lowLightOvershrink * max(params.lowLight, plan.lowKey)
         params.applyLowKey(plan.lowKey)
+        params.exposureBoost = plan.exposureBoost
+        params.mlMix = max(params.mlMix, plan.exposureBoost)
         // Photon-starved: the learned denoiser takes a larger share (0.7 -> 0.9 at low-light strength 1); the classic
         // luma stages left a crust of 3-10 px grain (high-pass luma std 1.0 vs 0.65 with the learned denoiser).
         params.mlMix = max(params.mlMix, (RenderParams.lowKeyMLMix + 0.2 * params.lowLight) * plan.lowKey * (params.lowLight > 0 ? 1 : 0))

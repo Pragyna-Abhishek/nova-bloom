@@ -88,6 +88,8 @@ struct RenderPlan {
     var noiseSigma: Double = 0
     /// Night-look weight 0...1 (`RenderAnalysis.lowKey`): lower exposure, no shadow lift, real black point, calmer sharpening.
     var lowKey: Float = 0
+    /// 0...1: how much brighter than the base low-key target the exposure was set (`RenderAnalysis.plan`, exposure headroom).
+    var exposureBoost: Float = 0
 
     /// Plan with identity colour handling (tests of individual stages).
     static func identity(width: Int, height: Int, pattern: String) -> RenderPlan {
@@ -131,6 +133,8 @@ struct RenderParams {
     var blackFloor: Float = 0
     /// Night-look weight 0...1 (`RenderPlan.lowKey`), see `applyLowKey`.
     var lowKey: Float = 0
+    /// `RenderPlan.exposureBoost`: the learned denoiser takes the whole image and the classic luma pass stays at full strength.
+    var exposureBoost: Float = 0
     /// Learned-denoiser share at full low key when the user did not enable it (partial: full ML looks painterly on flat walls).
     static let lowKeyMLMix: Float = 0.7
 

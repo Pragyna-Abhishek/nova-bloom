@@ -503,8 +503,11 @@ final class LearnedDenoiser {
     static func classicParams(after p: RenderParams, mix: Float = 1) -> RenderParams {
         var q = p
         let t = min(max(mix, 0), 1)
-        q.chromaStrength = p.chromaStrength * (1 - 0.65 * t)
+        q.chromaStrength = p.chromaStrength * (1 - 0.65 * t * (1 - p.lowKey))
         q.lumaStrength = p.lumaStrength * (1 - t)
+        // Exposed brighter than the base look (`RenderPlan.exposureBoost`): the extra noise is paid for with a full classic
+        // luma pass after the learned one.
+        q.lumaStrength += (max(p.lumaStrength, 1) - q.lumaStrength) * p.exposureBoost
         return q
     }
 }

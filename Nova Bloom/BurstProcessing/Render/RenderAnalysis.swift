@@ -51,6 +51,12 @@ enum RenderAnalysis {
     /// Auto-exposure median target at low key = this fraction of the normal target (stock Night mode keeps
     /// a wall at ~half our previous luma and the full frame at ~45%).
     static let lowKeyMidScale = 0.8
+    /// Median-target scale reached with full exposure headroom (see `plan`), SNR range and exposed-noise range of the headroom.
+    static let lowKeyBrightScale = 1.45
+    /// Warmth retention given up at full exposure boost (brighter exposure, the S-curve and the warm cast stack into too much saturation).
+    static let brightWarmthDrop = 0.25
+    static let brightSNRLo = 3.0, brightSNRHi = 4.0
+    static let brightSigmaLo = 0.02, brightSigmaHi = 0.03
     /// A noise-only frame must never be brightened until the noise itself is bright: the exposed luma
     /// sigma (per 2x2 cell) is capped at this (linear), fading in below SNR `noiseCapSNR`.
     static let maxExposedNoiseSigma = 0.05
@@ -405,8 +411,23 @@ enum RenderAnalysis {
             wb.neutral[0] *= exp(-bias); wb.neutral[2] *= exp(-bias)
             color = DNGColor.cameraToP3(neutral: wb.neutral, cm1: colorMatrix1, cm2: colorMatrix2)
         }
-        let auto0 = autoExposure(q, offsets: off, neutral: wb.neutral, matrix: color.matrix,
-                                 midTarget: 0.06 * (1 - (1 - lowKeyMidScale) * Double(key)))
+        // Exposure headroom: with a merged SNR above `brightSNRLo` and a base exposed noise sigma below `brightSigmaLo`
+        // the night look may expose brighter than the base low-key target (stock Night keeps the wall of a 4-SNR stack
+        // ~1.5 stops above a 3-SNR lamp-lit scene's), fading out as the amplified noise would become visible.
+        func exposure(midScale: Double) -> Double {
+            autoExposure(q, offsets: off, neutral: wb.neutral, matrix: color.matrix,
+                         midTarget: 0.06 * (1 - (1 - midScale) * Double(key)))
+        }
+        let baseScale = lowKeyMidScale
+        var auto0 = exposure(midScale: baseScale)
+        var boost = 0.0
+        let headroom = LowLight.smoothstep(brightSNRLo, brightSNRHi, snr) * (1 - LowLight.smoothstep(brightSigmaLo, brightSigmaHi, sigma * auto0))
+        if headroom > 0 {
+            // Only the night look: the weight reaches 1 at half key, 0 for bright scenes (bit-identical there).
+            boost = headroom * min(1, 2 * Double(key))
+            let bs = lowKeyBrightScale
+            auto0 = exposure(midScale: baseScale + (bs - baseScale) * headroom)
+        }
         let peak = LowLight.peakSNR(q, offsets: off, neutral: wb.neutral, matrix: color.matrix.m)
         let auto = noiseCappedGain(auto0, sigma: sigma, snr: snr, peakSNR: peak)
         let gain = auto * pow(2, settings.toneMapExposure)
@@ -415,7 +436,8 @@ enum RenderAnalysis {
         plan.offsets = SIMD4(Float(off[0]), Float(off[1]), Float(off[1]), Float(off[2]))
         plan.gains = SIMD4(Float(gain / wb.neutral[0]), Float(gain), Float(gain), Float(gain / wb.neutral[2]))
         // Keep part of the illuminant's colour (warm light stays warm), see `illuminantRetention`.
-        let keep = DNGColor.illuminantRetention(kelvin: color.temperature, amount: settings.warmth + Double(key) * max(lowKeyWarmth - settings.warmth, 0))
+        let keep = DNGColor.illuminantRetention(kelvin: color.temperature, amount: settings.warmth + Double(key) * max(lowKeyWarmth - settings.warmth, 0)
+                                                  - brightWarmthDrop * boost * Double(key))
         let warm = Mat3(m: [keep[0], 0, 0, 0, keep[1], 0, 0, 0, keep[2]]) * color.matrix
         plan.camToP3 = warm.m.map { Float($0) }
         if ProcessInfo.processInfo.environment["NOVA_DEBUG"] != nil {
@@ -438,6 +460,7 @@ enum RenderAnalysis {
         // clearly stands out of the noise (peak SNR on 8x8 blocks) only the smoothing is used.
         plan.lowLightGrade = low > 0 ? snrLow * structureFree / low : 1
         plan.lowKey = key
+        plan.exposureBoost = Float(boost)
         plan.chromaNoise = ChromaNoise.strength(snr: snr)
         plan.exposureGain = gain
         plan.noiseSigma = sigma * gain
