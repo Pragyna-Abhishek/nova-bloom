@@ -9,7 +9,7 @@ mkdir -p "$OUT"
 
 sources=(
   "${NBPROC_MAIN:-$ROOT/tools/nbproc/main.swift}" "$ROOT/tools/nbproc/Shims.swift"
-  "$APP/CaptureDiagnostics.swift" "$APP/NoiseCalibration.swift" "$APP"/NightExposurePlanner.swift(N)
+  "$APP/CaptureDiagnostics.swift" "$APP/CaptureReadiness.swift" "$APP/NoiseCalibration.swift" "$APP"/NightExposurePlanner.swift(N)
   "$BP"/*.swift(N) "$BP"/Alignment/*.swift(N) "$BP"/Metal/*.swift(N) "$BP"/Render/*.swift(N) "$BP"/Denoiser/*.swift(N) "$BP"/DNG/*.swift(N) "$BP"/Dev/*.swift(N)
 )
 # App-only files (Core Data, SwiftUI, legacy Core Image finishing).
@@ -22,6 +22,7 @@ done
 
 # NBPROC_MAIN / NBPROC_NAME build another tool from the same sources (tools/denoiser/build_eval.sh).
 NAME="${NBPROC_NAME:-nbproc}"
+rm -f "$OUT/$NAME"  # a failed compile must not leave a stale binary behind
 xcrun -sdk macosx swiftc -O -module-name "$NAME" -target arm64-apple-macos15.0 \
   "${filtered[@]}" -o "$OUT/$NAME" 2>&1 | grep -v "^warning\|: warning:" || true
 [[ -x "$OUT/$NAME" ]] || { echo "swiftc failed"; exit 1; }
