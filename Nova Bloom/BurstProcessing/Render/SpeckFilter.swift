@@ -30,13 +30,31 @@ enum SpeckFilter {
                 for x in 2..<(w - 2) {
                     let i = y * w + x
                     let v = s[i]
-                    let nb = [s[i - 2], s[i + 2], s[i - 2 * w], s[i + 2 * w],
-                              s[i - 2 * w - 2], s[i - 2 * w + 2], s[i + 2 * w - 2], s[i + 2 * w + 2]]
-                    let mx = nb.max()!, mn = nb.min()!
+                    var a = s[i - 2]
+                    var b = s[i + 2]
+                    var c = s[i - 2 * w]
+                    var d = s[i + 2 * w]
+                    var e = s[i - 2 * w - 2]
+                    var f = s[i - 2 * w + 2]
+                    var g = s[i + 2 * w - 2]
+                    var h = s[i + 2 * w + 2]
+                    let mx = max(max(max(a, b), max(c, d)), max(max(e, f), max(g, h)))
+                    let mn = min(min(min(a, b), min(c, d)), min(min(e, f), min(g, h)))
                     let t = k * vr[i].squareRoot()
                     if v - mx > t || mn - v > t {
-                        let sorted = nb.sorted()
-                        op[i] = 0.5 * (sorted[3] + sorted[4])
+                        // Selection network: after the last layer d and e hold the 4th and 5th smallest values (not a full sort).
+                        if a > b { swap(&a, &b) }; if c > d { swap(&c, &d) }
+                        if e > f { swap(&e, &f) }; if g > h { swap(&g, &h) }
+                        if a > c { swap(&a, &c) }; if b > d { swap(&b, &d) }
+                        if e > g { swap(&e, &g) }; if f > h { swap(&f, &h) }
+                        if b > c { swap(&b, &c) }; if f > g { swap(&f, &g) }
+                        if a > e { swap(&a, &e) }; if b > f { swap(&b, &f) }
+                        if c > g { swap(&c, &g) }; if d > h { swap(&d, &h) }
+                        if c > e { swap(&c, &e) }; if d > f { swap(&d, &f) }
+                        if b > c { swap(&b, &c) }; if d > e { swap(&d, &e) }
+                        if c > d { swap(&c, &d) }; if e > f { swap(&e, &f) }
+                        if d > e { swap(&d, &e) }
+                        op[i] = 0.5 * (d + e)
                         n += 1
                     }
                 }
