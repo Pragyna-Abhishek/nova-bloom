@@ -64,6 +64,15 @@ enum RenderAnalysis {
     /// Bright-end SNR (`LowLight.peakSNR`) range over which the cap relaxes to `litNoiseSigma`.
     static let peakLo = 0.5, peakHi = 2.5
     static let litNoiseSigma = 0.15
+
+    /// Exposure headroom from merged SNR and noise sigma exposed at the base low-key scale.
+    /// Returns the headroom fraction, its key-weighted warmth boost, and the corresponding median-target scale.
+    static func exposureHeadroom(snr: Double, exposedSigma: Double, key: Float) -> (headroom: Double, boost: Double, midScale: Double) {
+        let headroom = LowLight.smoothstep(brightSNRLo, brightSNRHi, snr) * (1 - LowLight.smoothstep(brightSigmaLo, brightSigmaHi, exposedSigma))
+        let boost = headroom * min(1, 2 * Double(key))
+        let midScale = lowKeyMidScale + (lowKeyBrightScale - lowKeyMidScale) * headroom
+        return (headroom, boost, midScale)
+    }
     /// Peak SNR range over which the low-light stage's pedestal removal / exposure boost fades out (structure exists).
     static let structureLo = 1.0, structureHi = 4.0
     static let structuredMaxStrength: Float = 0.8
@@ -421,12 +430,11 @@ enum RenderAnalysis {
         let baseScale = lowKeyMidScale
         var auto0 = exposure(midScale: baseScale)
         var boost = 0.0
-        let headroom = LowLight.smoothstep(brightSNRLo, brightSNRHi, snr) * (1 - LowLight.smoothstep(brightSigmaLo, brightSigmaHi, sigma * auto0))
-        if headroom > 0 {
+        let headroomResult = exposureHeadroom(snr: snr, exposedSigma: sigma * auto0, key: key)
+        if headroomResult.headroom > 0 {
             // Only the night look: the weight reaches 1 at half key, 0 for bright scenes (bit-identical there).
-            boost = headroom * min(1, 2 * Double(key))
-            let bs = lowKeyBrightScale
-            auto0 = exposure(midScale: baseScale + (bs - baseScale) * headroom)
+            boost = headroomResult.boost
+            auto0 = exposure(midScale: headroomResult.midScale)
         }
         let peak = LowLight.peakSNR(q, offsets: off, neutral: wb.neutral, matrix: color.matrix.m)
         let auto = noiseCappedGain(auto0, sigma: sigma, snr: snr, peakSNR: peak)
