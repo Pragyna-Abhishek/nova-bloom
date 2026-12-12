@@ -510,7 +510,11 @@ private final class ContinuedProcessingLease {
         request.strategy = .fail
         request.requiredResources = .gpu
         do {
-            try BGTaskScheduler.shared.submit(request)
+            if #available(iOS 27.0, *) {
+                try await BGTaskScheduler.shared.submitTaskRequest(request)
+            } else {
+                try BGTaskScheduler.shared.submit(request)
+            }
             return true
         } catch {
             print("ProcessingQueue: continued-processing submission failed: \(error)")

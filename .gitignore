@@ -7,6 +7,14 @@ DerivedData/
 build/
 *.xcuserstate
 
+# Local credentials and signing material
+.env
+.env.*
+*.pem
+*.p12
+*.p8
+*.mobileprovision
+
 # Not part of the app repo
 Blog/
 docs/
