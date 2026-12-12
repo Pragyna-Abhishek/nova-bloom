@@ -92,6 +92,26 @@ enum BayerPipeline {
         }
         guard CFALayout.offsets(pattern: first.info.pattern) != nil else { return nil }
 
+        // Exposure sanity: the sensor sometimes delivers a frame (typically frame 0, AE lag) at an ISO/shutter
+        // nobody asked for. Such frames are dropped before black estimation, hot pixels and merging, and never
+        // become the reference. Planned bracket frames (matching their request) stay and are scaled.
+        let exposurePlan = BurstExposure.plan(infos: frames.map(\.info))
+        var exposureNote = ""
+        if !exposurePlan.excluded.isEmpty {
+            let list = exposurePlan.excluded.map { frames[$0].index }
+            exposureNote = "; dropped \(list.count) frame(s) with an unrequested exposure (frame \(list.map(String.init).joined(separator: ", ")))"
+            if ProcessInfo.processInfo.environment["NOVA_DEBUG"] != nil {
+                for i in exposurePlan.excluded {
+                    let f = frames[i].info
+                    print("exposure: dropping frame \(frames[i].index) (ISO \(f.iso), \(f.exposure) s, raw scale \(BurstExposure.rawScale(f)) vs dominant \(exposurePlan.dominantScale))")
+                }
+            }
+        }
+        // Positions (in the kept list) allowed as reference.
+        let keptSet = Set(exposurePlan.used)
+        let candidates: [Int] = exposurePlan.referenceCandidates.map { c in exposurePlan.used.firstIndex(of: c)! }
+        if keptSet.count != frames.count { frames = exposurePlan.used.map { frames[$0] } }
+
         var calibration = calibration
         // Black pedestal from the data (see BlackLevelEstimator): lowers the calibration / DNG level when the
         // burst's own block means prove it too high. Without a calibration it also stands in as the entry.
@@ -133,24 +153,27 @@ enum BayerPipeline {
         let aligning = settings.alignFrames && alignmentProvider == nil && frames.count > 1
         var refPyramid: LumaPyramid?
         var gyroSamples: [GyroSample] = []
-        var refPos = min(max(settings.referenceExposureIndex, 0), frames.count - 1)
+        // `candidates` is every frame unless the exposure plan found mismatched ones.
+        var refPos = candidates[min(max(settings.referenceExposureIndex, 0), candidates.count - 1)]
         if aligning {
             progress?(.message("Selecting reference frame", stage: .aligning(0)))
             var pyramids: [LumaPyramid] = []
-            for frame in frames.prefix(3) {
+            let firstCandidates = Array(candidates.prefix(3))
+            for pos in firstCandidates {
+                let frame = frames[pos]
                 guard let data = try? frame.loadCFA(),
                       let pyramid = LumaPyramid.make(cfaData: data, info: frame.info) else { continue }
                 pyramids.append(pyramid)
             }
-            if pyramids.count == min(3, frames.count) {
-                refPos = ReferenceSelector.select(from: pyramids, limit: 3)
-                refPyramid = pyramids[refPos]
+            if pyramids.count == firstCandidates.count {
+                let pick = ReferenceSelector.select(from: pyramids, limit: 3)
+                refPos = firstCandidates[pick]
+                refPyramid = pyramids[pick]
             }
             let motionURL = frames[0].cfaURL.deletingLastPathComponent().appendingPathComponent("motion.json")
             if let data = try? Data(contentsOf: motionURL) { gyroSamples = GyroSeed.decodeSamples(data) }
         }
         let reference = frames[refPos]
-        let refScale = max(1e-9, reference.info.exposure * reference.info.iso)
 
         // Per-burst hot pixels, folded into the calibration's hot-pixel list that both stackers repair.
         var hotPixelCount = 0
@@ -235,13 +258,27 @@ enum BayerPipeline {
                                                                                    imageHeight: refPyramid.levels[0].height),
                                              width: refPyramid.levels[0].width,
                                              height: refPyramid.levels[0].height)
-                    return BurstAligner.align(reference: refPyramid, moving: moving, seed: seed,
-                                              noiseVariance: refPyramid.expectedNoiseVariance(info: reference.info))
+                    // A resting phone: the attitude seed only drifts (see StillGuard), so search around zero and
+                    // keep tile vectors from jumping away from the burst-wide translation.
+                    let still = ProcessInfo.processInfo.environment["NOVA_NO_STILLGUARD"] == nil
+                        && StillGuard.isStill(samples: samples, from: refTime, to: info.photoTimestamp)
+                    let raw = BurstAligner.align(reference: refPyramid, moving: moving, seed: still ? nil : seed,
+                                                 noiseVariance: refPyramid.expectedNoiseVariance(info: reference.info))
+                    guard still else { return raw }
+                    let guarded = StillGuard.apply(to: raw)
+                    if ProcessInfo.processInfo.environment["NOVA_DEBUG"] != nil {
+                        print("still guard: frame t=\(info.photoTimestamp) replaced \(guarded.replaced) of \(raw.vectors.count) tile vectors")
+                    }
+                    return guarded.field
                 }
             }
             try Task.checkCancellation()
+            if let field, ProcessInfo.processInfo.environment["NOVA_DEBUG"] != nil {
+                print("align frame \(frame.index): \(BayerPipeline.describe(field))")
+            }
 
-            let gain = refScale / max(1e-9, frame.info.exposure * frame.info.iso)
+            // Raw-domain gain (shutter x analog gain), not ISO x shutter: the raw stops scaling above ~ISO 430.
+            let gain = BurstExposure.gain(from: frame.info, to: reference.info)
             try await profiler.measureAsync(.fuse) {
                 try await stacker.add(cfa: cfa, info: frame.info, gain: gain, field: field, robustness: robustness)
                 if let active = resolver {
@@ -264,7 +301,7 @@ enum BayerPipeline {
         }
         // Unique per run: outputs of different bursts share the processed/ directory.
         let run = "\(reference.cfaURL.deletingLastPathComponent().lastPathComponent.prefix(8))-\(Int(Date().timeIntervalSince1970))"
-        var notes = "Stack of \(merged.framesMerged) frames (full resolution, mean effective N \(String(format: "%.1f", merged.meanEffectiveN)), \(hotPixelCount) hot pixels repaired)"
+        var notes = "Stack of \(merged.framesMerged) frames (full resolution, mean effective N \(String(format: "%.1f", merged.meanEffectiveN)), \(hotPixelCount) hot pixels repaired)\(exposureNote)"
         // The DNG gets the uncorrected mosaic: it carries the vignetting opcode for the raw developer.
         var mergedDNG: URL?
         if settings.writeMergedDNG || settings.renderEngine == .apple {
@@ -333,6 +370,19 @@ enum BayerPipeline {
                                      orientation: orientation, directory: directory)
         }
         return output
+    }
+
+    /// One-line summary of an alignment field (debug): confident tile share, median vector, spread.
+    static func describe(_ f: AlignmentField) -> String {
+        let idx = f.confidence.indices.filter { f.confidence[$0] > 0.5 }
+        guard !idx.isEmpty else { return "no confident tiles (0 of \(f.confidence.count))" }
+        let xs = idx.map { f.vectors[$0].x }.sorted(), ys = idx.map { f.vectors[$0].y }.sorted()
+        let mx = xs[xs.count / 2], my = ys[ys.count / 2]
+        let spread = idx.map { hypot(f.vectors[$0].x - mx, f.vectors[$0].y - my) }.sorted()
+        let meanConf = f.confidence.reduce(0, +) / Float(f.confidence.count)
+        return String(format: "conf>0.5 %d/%d (mean conf %.2f), median shift (%.2f, %.2f) px, spread p50 %.2f p90 %.2f max %.2f",
+                      idx.count, f.confidence.count, meanConf, mx, my, spread[spread.count / 2],
+                      spread[Int(Float(spread.count - 1) * 0.9)], spread.last ?? 0)
     }
 
     /// Writes the reference frame's capture metadata (date, camera, lens, ISO, per-frame shutter, "N x t s"
