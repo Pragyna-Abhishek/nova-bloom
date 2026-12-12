@@ -228,16 +228,24 @@ kernel void accumulateFrame(device const float *warped [[buffer(0)]],
     float a;
     sampleField(p.field, vectors, confidence, gid >> 1, vec, a);
     if (p.hasReject != 0) {
-        float sum = 0.0f, n = 0.0f;
+        float sum = 0.0f, n = 0.0f, sum3 = 0.0f, n3 = 0.0f;
         int x0 = max(0, int(gid.x) - kPoolRadius), x1 = min(int(p.width) - 1, int(gid.x) + kPoolRadius);
         int y0 = max(0, int(gid.y) - kPoolRadius), y1 = min(int(p.height) - 1, int(gid.y) + kPoolRadius);
         for (int yy = y0; yy <= y1; yy++) {
             for (int xx = x0; xx <= x1; xx++) {
                 float z = z2[uint(yy) * p.width + uint(xx)];
-                if (z >= 0.0f) { sum += z; n += 1.0f; }
+                if (z >= 0.0f) {
+                    sum += z; n += 1.0f;
+                    if (abs(xx - int(gid.x)) <= 1 && abs(yy - int(gid.y)) <= 1) { sum3 += z; n3 += 1.0f; }
+                }
             }
         }
-        if (n > 0.0f) a *= outlierWeight(sqrt(sum / n), p.rejectK);
+        if (n > 0.0f) {
+            // Larger of the 5x5 and 3x3 means (mirrors BayerMerge.pooledOutlierWeight).
+            float m = sum / n;
+            if (n3 > 0.0f) m = max(m, sum3 / n3);
+            a *= outlierWeight(sqrt(m), p.rejectK);
+        }
     }
     if (a <= 0.0f) return;
 

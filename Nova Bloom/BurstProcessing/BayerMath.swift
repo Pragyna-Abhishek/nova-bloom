@@ -28,7 +28,7 @@
 //  - Per sample: weight = tileConfidence * outlierWeight / variance. Clipped taps are excluded
 //    (weight 0). Where no frame has a valid sample the reference value is used.
 //  - Outlier weight (frames other than the reference): z^2 = (frame - ref)^2 / (var_ref + var_frame)
-//    pooled over a (2R+1)^2 window of valid sites, t = sqrt(mean z^2); weight 1 for t <= k, smooth
+//    pooled over a (2R+1)^2 window of valid sites (also over the 3x3 window, the larger mean wins), t = sqrt(mean z^2); weight 1 for t <= k, smooth
 //    falloff to 0 at t >= 2k, with k = ProcessingSettings.motionRobustness.
 //  - Merged variance = sum(a^2 / var) / (sum(a / var))^2 with a = confidence * outlierWeight.
 //
@@ -343,18 +343,26 @@ enum BayerMerge {
         return out
     }
 
-    /// Outlier weight at a site from the pooled z^2 map (1 when the window has no valid sample).
+    /// Outlier weight at a site from the pooled z^2 map (1 when the window has no valid sample). The statistic is the
+    /// larger of the 5x5 mean and the 3x3 mean: a displaced contour that covers only a few sites is not diluted by
+    /// agreeing neighbours (noise alone keeps both means near 1, far below k^2 >= 2.25).
     static func pooledOutlierWeight(z2: [Float], width: Int, height: Int, x: Int, y: Int, k: Float) -> Float {
         var sum: Float = 0, n: Float = 0
+        var sum3: Float = 0, n3: Float = 0
         let r = poolRadius
         for yy in max(0, y - r)...min(height - 1, y + r) {
             for xx in max(0, x - r)...min(width - 1, x + r) {
                 let z = z2[yy * width + xx]
-                if z >= 0 { sum += z; n += 1 }
+                if z >= 0 {
+                    sum += z; n += 1
+                    if abs(xx - x) <= 1 && abs(yy - y) <= 1 { sum3 += z; n3 += 1 }
+                }
             }
         }
         if n == 0 { return 1 }
-        return outlierWeight(rmsZ: (sum / n).squareRoot(), k: k)
+        var m = sum / n
+        if n3 > 0 { m = max(m, sum3 / n3) }
+        return outlierWeight(rmsZ: m.squareRoot(), k: k)
     }
 }
 
@@ -438,6 +446,7 @@ final class CPUFullResAccumulator {
         var samples = [Float](repeating: 0, count: sumW.count)
         var variance = samples
         var neffSum: Double = 0
+        var effN: [Float]? = BayerDebug.dumpEffN != nil ? [Float](repeating: 0, count: samples.count) : nil
         for y in 0..<height {
             for x in 0..<width {
                 let i = y * width + x
@@ -451,9 +460,11 @@ final class CPUFullResAccumulator {
                     variance[i] = refVar
                 }
                 neffSum += Double(refVar / variance[i])
+                effN?[i] = refVar / variance[i]
             }
         }
         return MergedCFA(width: width, height: height, pattern: pattern, samples: samples, variance: variance,
-                         meanEffectiveN: Float(neffSum / Double(max(1, samples.count))), framesMerged: framesMerged)
+                         meanEffectiveN: Float(neffSum / Double(max(1, samples.count))), framesMerged: framesMerged,
+                         effectiveN: effN)
     }
 }

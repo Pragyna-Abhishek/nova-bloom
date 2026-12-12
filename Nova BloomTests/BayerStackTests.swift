@@ -407,6 +407,58 @@ final class BayerStackTests: XCTestCase {
         XCTAssertLessThan((diff / c).squareRoot(), 0.1 * mergedSigma)
     }
 
+    /// The pooled outlier statistic is the larger of the 5x5 and 3x3 means: a 2-site displaced contour is not
+    /// diluted by agreeing neighbours, while noise-only maps (z^2 ~ 1) keep full weight.
+    func testPooledOutlierWeightIsNotDilutedAtThinDisplacedContours() {
+        let w = 21, h = 21
+        var z2 = [Float](repeating: 1, count: w * h)
+        for y in 0..<h { for x in 10..<12 { z2[y * w + x] = 25 } }   // a 2-column strip that disagrees
+        let k: Float = 3
+        func oldWeight(x: Int, y: Int) -> Float {
+            var sum: Float = 0, n: Float = 0
+            for yy in (y - 2)...(y + 2) { for xx in (x - 2)...(x + 2) { sum += z2[yy * w + xx]; n += 1 } }
+            return BayerMerge.outlierWeight(rmsZ: (sum / n).squareRoot(), k: k)
+        }
+        let x = 10, y = 10
+        let new = BayerMerge.pooledOutlierWeight(z2: z2, width: w, height: h, x: x, y: y, k: k)
+        XCTAssertLessThan(new, oldWeight(x: x, y: y) - 0.2)
+        XCTAssertLessThan(new, 0.8)
+        // Far from the strip and for pure noise nothing changes.
+        XCTAssertEqual(Double(BayerMerge.pooledOutlierWeight(z2: z2, width: w, height: h, x: 3, y: 10, k: k)), 1)
+        let noiseOnly = [Float](repeating: 1.3, count: w * h)
+        XCTAssertEqual(Double(BayerMerge.pooledOutlierWeight(z2: noiseOnly, width: w, height: h, x: 10, y: 10, k: k)), 1)
+    }
+
+    /// N good frames plus one frame whose edge sits 2 sites away (one half-res step): the merged edge must not
+    /// grow a second step of 1/N of the contrast at the displaced columns.
+    func testShiftedEdgeFrameDoesNotLeaveSecondEdge() {
+        let w = 64, h = 32, n = 12
+        let s = 5.39e-4, o = 1.31e-6
+        let low = 0.20, high = 0.28
+        let sigma = (s * low + o).squareRoot()
+        var rng = LCG(state: 7)
+        func scene(edgeX: Int) -> [Float] {
+            var img = [Float](repeating: Float(low), count: w * h)
+            for y in 0..<h { for x in edgeX..<w { img[y * w + x] = Float(high) } }
+            return img
+        }
+        func noisy(_ img: [Float]) -> [Float] { img.map { Float(Double($0) + sigma * rng.gaussian()) } }
+        var frames = (0..<n).map { _ in noisy(scene(edgeX: 32)) }
+        frames.append(noisy(scene(edgeX: 36)))   // shifted by 4 sites; columns 32...35 disagree
+        let nz = noise(s: s, o: o)
+        let robust = merge(reference: frames[0], frames: Array(frames.dropFirst()), width: w, height: h, noise: nz, k: 3)
+        let plain = merge(reference: frames[0], frames: Array(frames.dropFirst()), width: w, height: h, noise: nz, k: nil)
+        // Mean error over the disagreeing columns (truth = high there) against the bias the bad frame adds.
+        func bias(_ m: MergedCFA) -> Double {
+            var e = 0.0, c = 0.0
+            for y in 4..<(h - 4) { for x in 32..<36 { e += Double(m.samples[y * w + x]) - high; c += 1 } }
+            return e / c
+        }
+        let plainBias = bias(plain), robustBias = bias(robust)
+        XCTAssertLessThan(plainBias, -0.004)                         // ~ -(high-low)/(N+1): the doubled edge
+        XCTAssertGreaterThan(robustBias, plainBias * 0.5)            // rejection removes at least half of it
+    }
+
     // MARK: Half-res view
 
     func testHalfResPlanesPickEachCFASite() {

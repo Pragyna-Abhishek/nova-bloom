@@ -365,9 +365,11 @@ final class MetalBayerStacker: BayerStacker {
         for i in stride(from: 0, to: count, by: neffStride) { neff += Double(neffPtr[i]); neffN += 1 }
         let samples = Array(UnsafeBufferPointer(start: sumWX.contents().bindMemory(to: Float.self, capacity: count), count: count))
         let variance = Array(UnsafeBufferPointer(start: sumW.contents().bindMemory(to: Float.self, capacity: count), count: count))
+        let effN: [Float]? = BayerDebug.dumpEffN != nil
+            ? Array(UnsafeBufferPointer(start: neffPtr, count: count)) : nil
         self.sumWX = nil; self.sumW = nil; self.sumA2V = nil
         return MergedCFA(width: width, height: height, pattern: pattern, samples: samples, variance: variance,
-                         meanEffectiveN: Float(neff / Double(max(1, neffN))), framesMerged: frames)
+                         meanEffectiveN: Float(neff / Double(max(1, neffN))), framesMerged: frames, effectiveN: effN)
     }
 
     private static func threadgroup(for pipe: MTLComputePipelineState) -> MTLSize {

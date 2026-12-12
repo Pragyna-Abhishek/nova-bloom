@@ -109,8 +109,13 @@ enum BayerPipeline {
         }
         // Positions (in the kept list) allowed as reference.
         let keptSet = Set(exposurePlan.used)
-        let candidates: [Int] = exposurePlan.referenceCandidates.map { c in exposurePlan.used.firstIndex(of: c)! }
+        var candidates: [Int] = exposurePlan.referenceCandidates.map { c in exposurePlan.used.firstIndex(of: c)! }
         if keptSet.count != frames.count { frames = exposurePlan.used.map { frames[$0] } }
+        if let limit = BayerDebug.maxFrames, limit >= 1, limit < frames.count {   // debug: NOVA_MAX_FRAMES
+            frames = Array(frames.prefix(limit))
+            candidates = candidates.filter { $0 < limit }
+            if candidates.isEmpty { candidates = [0] }
+        }
 
         var calibration = calibration
         // Black pedestal from the data (see BlackLevelEstimator): lowers the calibration / DNG level when the
@@ -172,6 +177,16 @@ enum BayerPipeline {
             }
             let motionURL = frames[0].cfaURL.deletingLastPathComponent().appendingPathComponent("motion.json")
             if let data = try? Data(contentsOf: motionURL) { gyroSamples = GyroSeed.decodeSamples(data) }
+        }
+        // Debug: NOVA_REF_INDEX forces the reference (and its pyramid, which the aligner needs).
+        if let forced = BayerDebug.forcedReference, forced >= 0, forced < frames.count {
+            refPos = forced
+            if aligning {
+                let frame = frames[forced]
+                if let data = try? frame.loadCFA(), let pyramid = LumaPyramid.make(cfaData: data, info: frame.info) {
+                    refPyramid = pyramid
+                }
+            }
         }
         let reference = frames[refPos]
 
@@ -302,6 +317,9 @@ enum BayerPipeline {
         // Unique per run: outputs of different bursts share the processed/ directory.
         let run = "\(reference.cfaURL.deletingLastPathComponent().lastPathComponent.prefix(8))-\(Int(Date().timeIntervalSince1970))"
         var notes = "Stack of \(merged.framesMerged) frames (full resolution, mean effective N \(String(format: "%.1f", merged.meanEffectiveN)), \(hotPixelCount) hot pixels repaired)\(exposureNote)"
+        if BayerDebug.dumpEffN != nil {
+            BayerDebug.writeEffN(merged, to: directory.appendingPathComponent("\(run)-effn.png"))
+        }
         // The DNG gets the uncorrected mosaic: it carries the vignetting opcode for the raw developer.
         var mergedDNG: URL?
         if settings.writeMergedDNG || settings.renderEngine == .apple {

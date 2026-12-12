@@ -22,6 +22,8 @@ struct MergedCFA {
     /// Mean effective number of frames per pixel (1 = a single frame).
     var meanEffectiveN: Float
     var framesMerged: Int
+    /// Per-pixel n_eff = var_ref / var_merged. Only filled when NOVA_DUMP_EFFN is set (debug).
+    var effectiveN: [Float]? = nil
 }
 
 struct FullResRenderOutput {
