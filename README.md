@@ -1,6 +1,6 @@
 # Nova Bloom
 
-A low-light camera for iPhone, built from the raw sensor data up.
+A low-light camera for iPhone, built from the raw sensor data up. Please find the full project Deep Dive [here](https://abhi.works/projects/nova-bloom).
 
 Smartphone cameras are limited by hard physical constraints. Because of their small size, their sensors are only a few millimetres across, apertures are almost always fixed and the lenses are tiny. In the dark, each pixel collects only a handful of photons. This app uses computational photography to work around some of these limits. It captures many raw frames, estimates their noise, and merges them into one image.
 
